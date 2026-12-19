@@ -54,7 +54,7 @@ set_target_properties(arenaedm PROPERTIES
 if(ARENAEDM_WITH_ROOT)
     # Source ~/sw/bin/thisroot.sh first so ROOTSYS and the CMake config are visible.
     list(APPEND CMAKE_PREFIX_PATH "$ENV{ROOTSYS}")
-    find_package(ROOT REQUIRED COMPONENTS Tree RIO)
+    find_package(ROOT REQUIRED COMPONENTS Tree RIO ROOTNTuple)
     message(STATUS "ArenaEDM: ROOT I/O enabled (${ROOT_VERSION})")
 
     # The ROOT codec is a separate target. This ROOT distribution requires
@@ -75,6 +75,7 @@ if(ARENAEDM_WITH_ROOT)
             ArenaEDM::arenaedm
             ROOT::Tree
             ROOT::RIO
+            ROOT::ROOTNTuple
     )
     set_target_properties(arenaedm_root PROPERTIES
         OUTPUT_NAME arenaedm_root

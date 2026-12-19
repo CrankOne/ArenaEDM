@@ -6,13 +6,12 @@
 #include <vector>
 
 class TFile;
-class TTree;
 
 namespace arenaedm {
 namespace edm {
 namespace root_io {
 
-/// File-level metadata stored beside the per-type collection trees.
+/// File-level metadata stored beside the per-type collection ntuples.
 struct Meta {
     std::string rootType;
     ObjectID rootID = kNullID;
@@ -32,9 +31,6 @@ void write_meta(TFile & file, const Meta & meta);
 
 /// Reads and checks the metadata written by write_meta().
 Meta read_meta(TFile & file);
-
-/// Returns the named TTree or raises if it is absent.
-TTree * require_tree(TFile & file, const char * name);
 
 /// Closes and deletes a file opened by open_create() or open_read().
 void close_file(TFile * file);

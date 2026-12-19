@@ -5,7 +5,6 @@
 #include <TFile.h>
 #include <TObjString.h>
 #include <TParameter.h>
-#include <TTree.h>
 
 namespace arenaedm {
 namespace edm {
@@ -19,9 +18,9 @@ constexpr const char * kRootTypeName = "arenaedm_root_type";
 constexpr const char * kRootIDName = "arenaedm_root_id";
 constexpr const char * kTypesName = "arenaedm_types";
 constexpr const char * kNEventsName = "arenaedm_nevents";
-// Version 3 stores one row per event. Each type tree keeps object IDs and
-// field values as columns, so a reader issues one GetEntry per type.
-constexpr int kFormatVersion = 3;
+// Version 4 stores one RNTuple entry per event. Each type ntuple keeps object
+// IDs and field values as columns, so a reader loads one entry per type.
+constexpr int kFormatVersion = 4;
 
 TObjString * require_string(TFile & file, const char * name) {
     auto * obj = dynamic_cast<TObjString *>(file.Get(name));
@@ -67,7 +66,7 @@ void write_meta(TFile & file, const Meta & meta) {
     rootID.Write();
 
     // Type names are stored as one newline-separated string so the reader
-    // can bind the same collection trees that the writer produced.
+    // can bind the same collection ntuples that the writer produced.
     std::string joined;
     for(std::size_t i = 0; i < meta.types.size(); ++i) {
         if(i) joined.push_back('\n');
@@ -121,14 +120,6 @@ Meta read_meta(TFile & file) {
         raise("ROOT codec: negative event count");
     }
     return meta;
-}
-
-TTree * require_tree(TFile & file, const char * name) {
-    auto * tree = dynamic_cast<TTree *>(file.Get(name));
-    if(!tree) {
-        raise("ROOT codec: missing tree %s", name);
-    }
-    return tree;
 }
 
 void close_file(TFile * file) {
