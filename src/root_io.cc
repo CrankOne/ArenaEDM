@@ -19,8 +19,9 @@ constexpr const char * kRootTypeName = "arenaedm_root_type";
 constexpr const char * kRootIDName = "arenaedm_root_id";
 constexpr const char * kTypesName = "arenaedm_types";
 constexpr const char * kNEventsName = "arenaedm_nevents";
-// Version 2 adds the event count and per-row arenaedm_event index.
-constexpr int kFormatVersion = 2;
+// Version 3 stores one row per event. Each type tree keeps object IDs and
+// field values as columns, so a reader issues one GetEntry per type.
+constexpr int kFormatVersion = 3;
 
 TObjString * require_string(TFile & file, const char * name) {
     auto * obj = dynamic_cast<TObjString *>(file.Get(name));

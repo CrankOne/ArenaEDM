@@ -2,9 +2,10 @@
 
 /// Optional ROOT backend for the collection-plus-ID visitor model.
 ///
-/// The file stores one TTree per compound type. Each row is one object:
-/// `arenaedm_id` plus one branch group per field. References are object IDs,
-/// not nested ROOT objects, so shared hits and self-references keep identity.
+/// The file stores one TTree per compound type. Each row is one event:
+/// `arenaedm_ids` holds the object IDs of that type, and every field is a
+/// column with one value per object. References are object IDs, not nested
+/// ROOT objects, so shared hits and self-references keep identity.
 /// Collections store keys and either values or IDs. Unions store the active
 /// alternative index and the payload of that alternative.
 ///
@@ -47,13 +48,19 @@ class RootCodec;
 
 namespace root_detail {
 
-/// Type-erased branch buffer for one field or union alternative.
+/// Type-erased column buffer for one field or union alternative.
+///
+/// capture() appends one object's value. restore_at() writes column `index`
+/// back into one object. append_default() keeps union payload columns aligned
+/// when that alternative is inactive.
 struct FieldIO {
     virtual ~FieldIO() = default;
     virtual void bind_write(TTree & tree) = 0;
     virtual void bind_read(TTree & tree) = 0;
+    virtual void clear_write() = 0;
     virtual void capture(const void * attr, RootCodec & codec) = 0;
-    virtual void restore(void * attr, RootCodec & codec) = 0;
+    virtual void append_default() = 0;
+    virtual void restore_at(std::size_t index, void * attr, RootCodec & codec) = 0;
 };
 
 }  // namespace root_detail
@@ -77,12 +84,13 @@ public:
                            TypeState & state) {
             self.write_row(*static_cast<const T *>(ptr), tree, state);
         };
-        ops.bind_read = [](RootCodec & self, TTree & tree, TypeState & state) {
-            self.bind_read_row<T>(tree, state);
+        ops.bind_read = [](RootCodec & self, TTree & tree, TypeState & state,
+                           void * ptr) {
+            self.bind_read_row(*static_cast<T *>(ptr), tree, state);
         };
-        ops.read_row = [](RootCodec & self, void * ptr, TypeState & state,
-                          LocalMemory & lmem) {
-            self.read_row(*static_cast<T *>(ptr), state, lmem);
+        ops.read_row = [](RootCodec & self, void * ptr, std::size_t index,
+                          TypeState & state, LocalMemory & lmem) {
+            self.read_row(*static_cast<T *>(ptr), index, state, lmem);
         };
         _ops[ops.name] = ops;
         _states[ops.name] = TypeState{};
@@ -139,6 +147,10 @@ public:
     }
 
     /// Appends one event. Object IDs restart at 1 for every event.
+    ///
+    /// Each type that has objects in this event contributes one tree row.
+    /// Field values are appended into per-event columns, then the row is filled
+    /// once. A type with no objects in this event writes no row.
     template<typename Root>
     void write_event(Root & root) {
         if(!_writing || !_file) {
@@ -157,16 +169,17 @@ public:
 
         _file->cd();
         for(const auto & typeName : _writeOrder) {
-            TypeState & state = ensure_write_tree(typeName);
-            const auto & ops = require_ops(typeName);
             auto objects = _writeObjects.find(typeName);
-            if(objects == _writeObjects.end()) continue;
+            if(objects == _writeObjects.end() || objects->second.empty()) continue;
+            TypeState & state = ensure_write_tree(typeName);
+            state.clear_columns();
+            const auto & ops = require_ops(typeName);
             for(const void * ptr : objects->second) {
-                state.id = _writeIDs[typeName][ptr];
-                state.eventNo = static_cast<std::uint32_t>(_nEvents);
+                state.writeIDs.push_back(_writeIDs[typeName][ptr]);
                 ops.write_row(*this, ptr, *state.tree, state);
-                state.tree->Fill();
             }
+            state.eventNo = static_cast<std::uint32_t>(_nEvents);
+            state.tree->Fill();
         }
         _rootIDBuf = id_of(root);
         _eventIndex->Fill();
@@ -228,13 +241,15 @@ public:
             _eventIndex = root_io::require_tree(*_file, "arenaedm_events");
             _eventIndex->SetBranchAddress("root_id", &_rootIDBuf);
             for(const auto & typeName : _fileTypes) {
-                const auto & ops = require_ops(typeName);
+                require_ops(typeName);
                 TypeState & state = _states[typeName];
                 state.reset_read();
                 state.tree = root_io::require_tree(*_file, typeName.c_str());
-                state.tree->SetBranchAddress("arenaedm_id", &state.id);
+                // ID and event branches are enough to create objects. Field
+                // columns are bound later from the first live object of a
+                // type that has no default constructor.
+                state.tree->SetBranchAddress("arenaedm_ids", &state.readIDs);
                 state.tree->SetBranchAddress("arenaedm_event", &state.eventNo);
-                ops.bind_read(*this, *state.tree, state);
                 state.nextEntry = 0;
             }
             _reading = true;
@@ -274,40 +289,48 @@ public:
             std::string type;
             ObjectID id;
             void * ptr;
-            Long64_t entry;
+            std::size_t index;
         };
         std::vector<Pending> pending;
 
-        // First pass creates every object of this event. Field restore happens
-        // later so a ref may point at a row that appears after its owner.
+        // One GetEntry per type loads every object of that type for this event.
+        // Objects are created first so later field restore can resolve refs.
         for(const auto & typeName : _fileTypes) {
             const auto & ops = require_ops(typeName);
             TypeState & state = _states[typeName];
-            const Long64_t n = state.tree->GetEntries();
-            while(state.nextEntry < n) {
-                if(state.tree->GetEntry(state.nextEntry) <= 0) {
-                    raise("ROOT codec: cannot read %s entry %lld",
-                          typeName.c_str(),
-                          static_cast<long long>(state.nextEntry));
-                }
-                if(static_cast<int>(state.eventNo) != _nextEvent) break;
-                ops.create(*this, lmem, state.id);
-                pending.push_back(Pending{
-                        typeName, state.id,
-                        _readObjects[typeName][state.id],
-                        state.nextEntry});
-                ++state.nextEntry;
+            if(state.nextEntry >= state.tree->GetEntries()) continue;
+            if(state.tree->GetEntry(state.nextEntry) <= 0) {
+                raise("ROOT codec: cannot read %s entry %lld",
+                      typeName.c_str(),
+                      static_cast<long long>(state.nextEntry));
             }
+            if(static_cast<int>(state.eventNo) != _nextEvent) continue;
+            if(!state.readIDs) {
+                raise("ROOT codec: missing id column for %s", typeName.c_str());
+            }
+            for(std::size_t i = 0; i < state.readIDs->size(); ++i) {
+                const ObjectID id = (*state.readIDs)[i];
+                ops.create(*this, lmem, id);
+                pending.push_back(Pending{
+                        typeName, id, _readObjects[typeName][id], i});
+            }
+            ++state.nextEntry;
         }
 
         for(const auto & item : pending) {
             TypeState & state = _states[item.type];
-            if(state.tree->GetEntry(item.entry) <= 0) {
-                raise("ROOT codec: cannot refill %s entry %lld",
-                      item.type.c_str(),
-                      static_cast<long long>(item.entry));
+            const auto & ops = require_ops(item.type);
+            if(state.fields.empty()) {
+                // Bind field columns from the first restored object, then
+                // reload the same event row so those branch addresses fill.
+                ops.bind_read(*this, *state.tree, state, item.ptr);
+                if(state.tree->GetEntry(state.nextEntry - 1) <= 0) {
+                    raise("ROOT codec: cannot reload %s entry %lld",
+                          item.type.c_str(),
+                          static_cast<long long>(state.nextEntry - 1));
+                }
             }
-            require_ops(item.type).read_row(*this, item.ptr, state, lmem);
+            ops.read_row(*this, item.ptr, item.index, state, lmem);
         }
 
         auto result = find_root<Root>(_rootIDBuf);
@@ -341,18 +364,20 @@ public:
     }
 
 private:
-    /// Per-type TTree, object-id buffer, and field buffers.
+    /// Per-type TTree, ID column, and field columns.
     struct TypeState {
         std::string name;
         TTree * tree = nullptr;
-        std::uint32_t id = 0;
+        std::vector<std::uint32_t> writeIDs;
+        std::vector<std::uint32_t> * readIDs = nullptr;
         std::uint32_t eventNo = 0;
         Long64_t nextEntry = 0;
         std::unordered_map<std::string, std::unique_ptr<root_detail::FieldIO>> fields;
 
         void reset_write() {
             tree = nullptr;
-            id = 0;
+            writeIDs.clear();
+            readIDs = nullptr;
             eventNo = 0;
             nextEntry = 0;
             fields.clear();
@@ -360,10 +385,16 @@ private:
 
         void reset_read() {
             tree = nullptr;
-            id = 0;
+            writeIDs.clear();
+            readIDs = nullptr;
             eventNo = 0;
             nextEntry = 0;
             fields.clear();
+        }
+
+        void clear_columns() {
+            writeIDs.clear();
+            for(auto & field : fields) field.second->clear_write();
         }
 
         root_detail::FieldIO & field(const std::string & name) {
@@ -380,8 +411,8 @@ private:
         void (*collect)(RootCodec &, const void *);
         void (*create)(RootCodec &, LocalMemory &, ObjectID);
         void (*write_row)(RootCodec &, const void *, TTree &, TypeState &);
-        void (*bind_read)(RootCodec &, TTree &, TypeState &);
-        void (*read_row)(RootCodec &, void *, TypeState &, LocalMemory &);
+        void (*bind_read)(RootCodec &, TTree &, TypeState &, void *);
+        void (*read_row)(RootCodec &, void *, std::size_t, TypeState &, LocalMemory &);
     };
 
     std::unordered_map<std::string, TypeOps> _ops;
@@ -441,10 +472,10 @@ private:
         TypeState & state = _states[typeName];
         if(!state.tree) {
             state.name = typeName;
-            // One tree per type. arenaedm_event groups rows of the same event;
-            // arenaedm_id restores shared identity inside that event.
+            // One row per event. arenaedm_ids restores identity; field branches
+            // are columns with one value per object of this type.
             state.tree = new TTree(typeName.c_str(), typeName.c_str());
-            state.tree->Branch("arenaedm_id", &state.id);
+            state.tree->Branch("arenaedm_ids", &state.writeIDs);
             state.tree->Branch("arenaedm_event", &state.eventNo);
         }
         return state;
@@ -493,30 +524,14 @@ private:
     }
 
     template<typename T>
-    void bind_read_row(TTree & tree, TypeState & state) {
-        // Types with a default constructor can publish their field schema
-        // before the first row is read. Collection types need LocalMemory,
-        // so their buffers are created later from the first restored object.
-        if constexpr(std::is_default_constructible<T>::value) {
-            BindVisitor visitor{*this, tree, state};
-            T proto{};
-            Traits<T>::for_each_attr(visitor, proto);
-        }
+    void bind_read_row(T & obj, TTree & tree, TypeState & state) {
+        BindVisitor visitor{*this, tree, state};
+        Traits<T>::for_each_attr(visitor, obj);
     }
 
     template<typename T>
-    void read_row(T & obj, TypeState & state, LocalMemory & lmem) {
-        if(state.fields.empty()) {
-            BindVisitor visitor{*this, *state.tree, state};
-            // Collection types reach this path. Create the field buffers from
-            // the live object, attach them to the open tree, then reload the
-            // current entry so the new branch addresses are populated.
-            Traits<T>::for_each_attr(visitor, obj);
-            if(state.tree->GetEntry(state.tree->GetReadEntry()) <= 0) {
-                raise("ROOT codec: cannot reload current entry");
-            }
-        }
-        ReadVisitor visitor{*this, state};
+    void read_row(T & obj, std::size_t index, TypeState & state, LocalMemory & lmem) {
+        ReadVisitor visitor{*this, state, index};
         Traits<T>::for_each_attr(visitor, obj);
         (void) lmem;
     }
@@ -589,9 +604,10 @@ private:
     struct ReadVisitor {
         RootCodec & codec;
         TypeState & state;
+        std::size_t index;
         template<typename T>
         void operator()(const char * name, T & attr) {
-            state.field(name).restore(&attr, codec);
+            state.field(name).restore_at(index, &attr, codec);
         }
     };
 
@@ -637,105 +653,82 @@ public:
     }
 };
 
-// --- field buffers -------------------------------------------------------
+// --- field columns -------------------------------------------------------
 
 namespace root_detail {
 
-inline const char * leaf_code(const std::type_info & info) {
-    if(info == typeid(bool)) return "O";
-    if(info == typeid(char) || info == typeid(std::int8_t)) return "B";
-    if(info == typeid(unsigned char) || info == typeid(std::uint8_t)) return "b";
-    if(info == typeid(short) || info == typeid(std::int16_t)) return "S";
-    if(info == typeid(unsigned short) || info == typeid(std::uint16_t)) return "s";
-    if(info == typeid(int) || info == typeid(std::int32_t)) return "I";
-    if(info == typeid(unsigned int) || info == typeid(std::uint32_t)) return "i";
-    if(info == typeid(long) || info == typeid(std::int64_t)) return "L";
-    if(info == typeid(unsigned long) || info == typeid(std::uint64_t)) return "l";
-    if(info == typeid(long long)) return "L";
-    if(info == typeid(unsigned long long)) return "l";
-    if(info == typeid(float)) return "F";
-    if(info == typeid(double)) return "D";
-    return nullptr;
-}
-
-template<typename T>
-constexpr bool is_arith_scalar =
-        std::is_arithmetic<T>::value && !std::is_same<T, bool>::value
-        || std::is_same<T, bool>::value;
-
-}  // namespace root_detail
-
-namespace root_detail {
-
-/// Arithmetic scalar stored in one native ROOT leaf.
+/// Arithmetic scalar stored as one value per object.
 template<typename T>
 struct ArithField : FieldIO {
     std::string name;
-    T value{};
+    std::vector<T> writeValues;
+    std::vector<T> * readValues = nullptr;
     explicit ArithField(const char * name_) : name(name_) {}
-    void bind_write(TTree & tree) override { tree.Branch(name.c_str(), &value); }
-    void bind_read(TTree & tree) override { tree.SetBranchAddress(name.c_str(), &value); }
+    void bind_write(TTree & tree) override { tree.Branch(name.c_str(), &writeValues); }
+    void bind_read(TTree & tree) override { tree.SetBranchAddress(name.c_str(), &readValues); }
+    void clear_write() override { writeValues.clear(); }
     void capture(const void * attr, RootCodec &) override {
-        value = *static_cast<const T *>(attr);
+        writeValues.push_back(*static_cast<const T *>(attr));
     }
-    void restore(void * attr, RootCodec &) override {
-        *static_cast<T *>(attr) = value;
+    void append_default() override { writeValues.push_back(T{}); }
+    void restore_at(std::size_t index, void * attr, RootCodec &) override {
+        if(!readValues || index >= readValues->size()) {
+            raise("ROOT codec: missing arithmetic column value %s", name.c_str());
+        }
+        *static_cast<T *>(attr) = (*readValues)[index];
     }
 };
 
-/// Trivially copyable non-arithmetic value stored as raw bytes.
+/// Trivially copyable non-arithmetic value packed as bytes, one record per object.
 ///
 /// Extern types such as DetKey have no ROOT dictionary, so the codec writes
 /// their object representation instead of asking ROOT to split the struct.
 template<typename T>
 struct BytesField : FieldIO {
     std::string name;
-    std::string leaf;
-    unsigned char bytes[sizeof(T)]{};
-    explicit BytesField(const char * name_)
-        : name(name_)
-        , leaf(name + "[" + std::to_string(sizeof(T)) + "]/b")
-        {}
-    void bind_write(TTree & tree) override {
-        tree.Branch(name.c_str(), bytes, leaf.c_str());
-    }
-    void bind_read(TTree & tree) override {
-        tree.SetBranchAddress(name.c_str(), bytes);
-    }
+    std::vector<unsigned char> writeBytes;
+    std::vector<unsigned char> * readBytes = nullptr;
+    explicit BytesField(const char * name_) : name(name_) {}
+    void bind_write(TTree & tree) override { tree.Branch(name.c_str(), &writeBytes); }
+    void bind_read(TTree & tree) override { tree.SetBranchAddress(name.c_str(), &readBytes); }
+    void clear_write() override { writeBytes.clear(); }
     void capture(const void * attr, RootCodec &) override {
-        std::memcpy(bytes, attr, sizeof(T));
+        const auto * bytes = static_cast<const unsigned char *>(attr);
+        writeBytes.insert(writeBytes.end(), bytes, bytes + sizeof(T));
     }
-    void restore(void * attr, RootCodec &) override {
-        std::memcpy(attr, bytes, sizeof(T));
+    void append_default() override {
+        writeBytes.insert(writeBytes.end(), sizeof(T), 0);
+    }
+    void restore_at(std::size_t index, void * attr, RootCodec &) override {
+        if(!readBytes || (index + 1) * sizeof(T) > readBytes->size()) {
+            raise("ROOT codec: missing byte column value %s", name.c_str());
+        }
+        std::memcpy(attr, readBytes->data() + index * sizeof(T), sizeof(T));
     }
 };
 
-/// Fixed C array. Arithmetic elements use a ROOT array leaf; other trivially
-/// copyable elements are packed as bytes.
+/// Fixed C array packed as N values per object.
 template<typename T, std::size_t N>
 struct ArrayField : FieldIO {
     std::string name;
-    std::string leaf;
-    T values[N]{};
-    explicit ArrayField(const char * name_) : name(name_) {
-        if constexpr(std::is_arithmetic<T>::value) {
-            leaf = name + "[" + std::to_string(N) + "]/"
-                    + root_detail::leaf_code(typeid(T));
-        } else {
-            leaf = name + "[" + std::to_string(N * sizeof(T)) + "]/b";
-        }
-    }
-    void bind_write(TTree & tree) override {
-        tree.Branch(name.c_str(), values, leaf.c_str());
-    }
-    void bind_read(TTree & tree) override {
-        tree.SetBranchAddress(name.c_str(), values);
-    }
+    std::vector<T> writeValues;
+    std::vector<T> * readValues = nullptr;
+    explicit ArrayField(const char * name_) : name(name_) {}
+    void bind_write(TTree & tree) override { tree.Branch(name.c_str(), &writeValues); }
+    void bind_read(TTree & tree) override { tree.SetBranchAddress(name.c_str(), &readValues); }
+    void clear_write() override { writeValues.clear(); }
     void capture(const void * attr, RootCodec &) override {
-        std::memcpy(values, attr, sizeof(values));
+        const auto * values = static_cast<const T *>(attr);
+        writeValues.insert(writeValues.end(), values, values + N);
     }
-    void restore(void * attr, RootCodec &) override {
-        std::memcpy(attr, values, sizeof(values));
+    void append_default() override {
+        writeValues.insert(writeValues.end(), N, T{});
+    }
+    void restore_at(std::size_t index, void * attr, RootCodec &) override {
+        if(!readValues || (index + 1) * N > readValues->size()) {
+            raise("ROOT codec: missing array column value %s", name.c_str());
+        }
+        std::memcpy(attr, readValues->data() + index * N, N * sizeof(T));
     }
 };
 
@@ -743,45 +736,82 @@ struct ArrayField : FieldIO {
 template<typename T>
 struct RefField : FieldIO {
     std::string name;
-    std::uint32_t id = 0;
+    std::vector<std::uint32_t> writeIDs;
+    std::vector<std::uint32_t> * readIDs = nullptr;
     explicit RefField(const char * name_) : name(name_) {}
-    void bind_write(TTree & tree) override { tree.Branch(name.c_str(), &id); }
-    void bind_read(TTree & tree) override { tree.SetBranchAddress(name.c_str(), &id); }
+    void bind_write(TTree & tree) override { tree.Branch(name.c_str(), &writeIDs); }
+    void bind_read(TTree & tree) override { tree.SetBranchAddress(name.c_str(), &readIDs); }
+    void clear_write() override { writeIDs.clear(); }
     void capture(const void * attr, RootCodec & codec) override {
-        id = codec.ref_id(*static_cast<const mem::Ref<T> *>(attr));
+        writeIDs.push_back(codec.ref_id(*static_cast<const mem::Ref<T> *>(attr)));
     }
-    void restore(void * attr, RootCodec & codec) override {
-        *static_cast<mem::Ref<T> *>(attr) = codec.lookup_ref<T>(id);
+    void append_default() override { writeIDs.push_back(0); }
+    void restore_at(std::size_t index, void * attr, RootCodec & codec) override {
+        if(!readIDs || index >= readIDs->size()) {
+            raise("ROOT codec: missing ref column value %s", name.c_str());
+        }
+        *static_cast<mem::Ref<T> *>(attr) = codec.lookup_ref<T>((*readIDs)[index]);
     }
 };
 
-/// Linear collection of trivial values, including the size_t/plain MapTraits case.
+/// Linear collection of trivial values. Each object contributes a size and a
+/// flat run of values, so the event row stays columnar.
 template<typename Vec>
 struct VectorField : FieldIO {
     using Value = typename Vec::value_type;
-    std::string name;
+    std::string sizesName;
+    std::string valuesName;
+    std::vector<std::uint32_t> writeSizes;
     std::vector<Value> writeValues;
+    std::vector<std::uint32_t> * readSizes = nullptr;
     std::vector<Value> * readValues = nullptr;
-    explicit VectorField(const char * name_) : name(name_) {}
-    void bind_write(TTree & tree) override { tree.Branch(name.c_str(), &writeValues); }
-    void bind_read(TTree & tree) override { tree.SetBranchAddress(name.c_str(), &readValues); }
+    explicit VectorField(const char * name)
+        : sizesName(std::string(name) + "__n")
+        , valuesName(name)
+        {}
+    void bind_write(TTree & tree) override {
+        tree.Branch(sizesName.c_str(), &writeSizes);
+        tree.Branch(valuesName.c_str(), &writeValues);
+    }
+    void bind_read(TTree & tree) override {
+        tree.SetBranchAddress(sizesName.c_str(), &readSizes);
+        tree.SetBranchAddress(valuesName.c_str(), &readValues);
+    }
+    void clear_write() override {
+        writeSizes.clear();
+        writeValues.clear();
+    }
     void capture(const void * attr, RootCodec &) override {
         const auto & src = *static_cast<const Vec *>(attr);
-        writeValues.assign(src.begin(), src.end());
+        writeSizes.push_back(static_cast<std::uint32_t>(src.size()));
+        writeValues.insert(writeValues.end(), src.begin(), src.end());
     }
-    void restore(void * attr, RootCodec &) override {
+    void append_default() override { writeSizes.push_back(0); }
+    void restore_at(std::size_t index, void * attr, RootCodec &) override {
         auto & dest = *static_cast<Vec *>(attr);
         dest.clear();
-        if(!readValues) return;
-        dest.reserve(readValues->size());
-        for(const auto & item : *readValues) dest.push_back(item);
+        if(!readSizes || index >= readSizes->size()) {
+            raise("ROOT codec: missing vector column size %s", valuesName.c_str());
+        }
+        const std::size_t begin = offset(index);
+        const std::size_t n = (*readSizes)[index];
+        if(!readValues || begin + n > readValues->size()) {
+            raise("ROOT codec: missing vector column values %s", valuesName.c_str());
+        }
+        dest.reserve(n);
+        for(std::size_t i = 0; i < n; ++i) dest.push_back((*readValues)[begin + i]);
+    }
+    std::size_t offset(std::size_t index) const {
+        std::size_t begin = 0;
+        for(std::size_t i = 0; i < index; ++i) begin += (*readSizes)[i];
+        return begin;
     }
 };
 
-/// Map or multimap stored as parallel key and value branches.
+/// Map or multimap stored as per-object sizes plus flat key and value columns.
 ///
 /// A mapped Ref becomes an ID. A trivial mapped value is stored directly.
-/// Non-arithmetic keys are packed into a byte vector.
+/// Non-arithmetic keys are packed into a byte column.
 template<typename Map>
 struct MapField : FieldIO {
     using Key = typename Map::key_type;
@@ -790,14 +820,17 @@ struct MapField : FieldIO {
     static constexpr bool mappedRef = detail::is_ref<Mapped>::value;
     static constexpr bool mappedArith = std::is_arithmetic<Mapped>::value;
 
+    std::string sizesName;
     std::string keysName;
     std::string valuesName;
+    std::vector<std::uint32_t> writeSizes;
     std::vector<Key> writeKeys;
     std::vector<unsigned char> writePackedKeys;
     std::vector<std::uint32_t> writeIDs;
     std::vector<Mapped> writeMapped;
     std::vector<unsigned char> writePackedMapped;
 
+    std::vector<std::uint32_t> * readSizes = nullptr;
     std::vector<Key> * readKeys = nullptr;
     std::vector<unsigned char> * readPackedKeys = nullptr;
     std::vector<std::uint32_t> * readIDs = nullptr;
@@ -805,11 +838,13 @@ struct MapField : FieldIO {
     std::vector<unsigned char> * readPackedMapped = nullptr;
 
     explicit MapField(const char * name)
-        : keysName(std::string(name) + "__keys")
+        : sizesName(std::string(name) + "__n")
+        , keysName(std::string(name) + "__keys")
         , valuesName(std::string(name) + (mappedRef ? "__ids" : "__values"))
         {}
 
     void bind_write(TTree & tree) override {
+        tree.Branch(sizesName.c_str(), &writeSizes);
         if constexpr(keyArith) tree.Branch(keysName.c_str(), &writeKeys);
         else tree.Branch(keysName.c_str(), &writePackedKeys);
         if constexpr(mappedRef) tree.Branch(valuesName.c_str(), &writeIDs);
@@ -818,6 +853,7 @@ struct MapField : FieldIO {
     }
 
     void bind_read(TTree & tree) override {
+        tree.SetBranchAddress(sizesName.c_str(), &readSizes);
         if constexpr(keyArith) tree.SetBranchAddress(keysName.c_str(), &readKeys);
         else tree.SetBranchAddress(keysName.c_str(), &readPackedKeys);
         if constexpr(mappedRef) tree.SetBranchAddress(valuesName.c_str(), &readIDs);
@@ -825,13 +861,18 @@ struct MapField : FieldIO {
         else tree.SetBranchAddress(valuesName.c_str(), &readPackedMapped);
     }
 
-    void capture(const void * attr, RootCodec & codec) override {
-        const auto & src = *static_cast<const Map *>(attr);
+    void clear_write() override {
+        writeSizes.clear();
         writeKeys.clear();
         writePackedKeys.clear();
         writeIDs.clear();
         writeMapped.clear();
         writePackedMapped.clear();
+    }
+
+    void capture(const void * attr, RootCodec & codec) override {
+        const auto & src = *static_cast<const Map *>(attr);
+        writeSizes.push_back(static_cast<std::uint32_t>(src.size()));
         for(const auto & entry : src) {
             if constexpr(keyArith) {
                 writeKeys.push_back(entry.first);
@@ -850,52 +891,67 @@ struct MapField : FieldIO {
         }
     }
 
-    void restore(void * attr, RootCodec & codec) override {
+    void append_default() override { writeSizes.push_back(0); }
+
+    void restore_at(std::size_t index, void * attr, RootCodec & codec) override {
         auto & dest = *static_cast<Map *>(attr);
         dest.clear();
-        const std::size_t n = key_count();
-        if(value_count() != n) {
-            raise("ROOT codec: map key/value size mismatch");
+        if(!readSizes || index >= readSizes->size()) {
+            raise("ROOT codec: missing map column size %s", sizesName.c_str());
         }
+        const std::size_t begin = offset(index);
+        const std::size_t n = (*readSizes)[index];
         for(std::size_t i = 0; i < n; ++i) {
             Key key{};
             if constexpr(keyArith) {
-                key = (*readKeys)[i];
+                if(!readKeys || begin + i >= readKeys->size()) {
+                    raise("ROOT codec: missing map key column %s", keysName.c_str());
+                }
+                key = (*readKeys)[begin + i];
             } else {
-                std::memcpy(&key, readPackedKeys->data() + i * sizeof(Key), sizeof(Key));
+                if(!readPackedKeys || (begin + i + 1) * sizeof(Key) > readPackedKeys->size()) {
+                    raise("ROOT codec: missing packed map key column %s", keysName.c_str());
+                }
+                std::memcpy(&key, readPackedKeys->data() + (begin + i) * sizeof(Key), sizeof(Key));
             }
             Mapped mapped{};
             if constexpr(mappedRef) {
                 using Target = typename Mapped::element_type;
-                mapped = codec.lookup_ref<Target>((*readIDs)[i]);
+                if(!readIDs || begin + i >= readIDs->size()) {
+                    raise("ROOT codec: missing map id column %s", valuesName.c_str());
+                }
+                mapped = codec.lookup_ref<Target>((*readIDs)[begin + i]);
             } else if constexpr(mappedArith) {
-                mapped = (*readMapped)[i];
+                if(!readMapped || begin + i >= readMapped->size()) {
+                    raise("ROOT codec: missing map value column %s", valuesName.c_str());
+                }
+                mapped = (*readMapped)[begin + i];
             } else {
-                std::memcpy(&mapped, readPackedMapped->data() + i * sizeof(Mapped), sizeof(Mapped));
+                if(!readPackedMapped || (begin + i + 1) * sizeof(Mapped) > readPackedMapped->size()) {
+                    raise("ROOT codec: missing packed map value column %s", valuesName.c_str());
+                }
+                std::memcpy(&mapped, readPackedMapped->data() + (begin + i) * sizeof(Mapped), sizeof(Mapped));
             }
             dest.emplace(std::move(key), std::move(mapped));
         }
     }
 
-    std::size_t key_count() const {
-        if constexpr(keyArith) return readKeys ? readKeys->size() : 0;
-        else return readPackedKeys ? readPackedKeys->size() / sizeof(Key) : 0;
-    }
-
-    std::size_t value_count() const {
-        if constexpr(mappedRef) return readIDs ? readIDs->size() : 0;
-        else if constexpr(mappedArith) return readMapped ? readMapped->size() : 0;
-        else return readPackedMapped ? readPackedMapped->size() / sizeof(Mapped) : 0;
+    std::size_t offset(std::size_t index) const {
+        std::size_t begin = 0;
+        for(std::size_t i = 0; i < index; ++i) begin += (*readSizes)[i];
+        return begin;
     }
 };
 
-/// Union stored as an alternative index plus one payload field per non-empty
-/// alternative. Index 0 is reserved for std::monostate.
+/// Union stored as an alternative index column plus payload columns.
+/// Index 0 is reserved for std::monostate. Inactive payloads append a default
+/// so every column stays aligned with the object index.
 template<typename Variant>
 struct UnionField : FieldIO {
     std::string name;
     std::string indexName;
-    std::uint32_t index = 0;
+    std::vector<std::uint32_t> writeIndex;
+    std::vector<std::uint32_t> * readIndex = nullptr;
     std::vector<std::unique_ptr<FieldIO>> payloads;
 
     explicit UnionField(const char * name_)
@@ -906,26 +962,37 @@ struct UnionField : FieldIO {
     }
 
     void bind_write(TTree & tree) override {
-        tree.Branch(indexName.c_str(), &index);
+        tree.Branch(indexName.c_str(), &writeIndex);
         for(auto & payload : payloads) payload->bind_write(tree);
     }
     void bind_read(TTree & tree) override {
-        tree.SetBranchAddress(indexName.c_str(), &index);
+        tree.SetBranchAddress(indexName.c_str(), &readIndex);
         for(auto & payload : payloads) payload->bind_read(tree);
+    }
+    void clear_write() override {
+        writeIndex.clear();
+        for(auto & payload : payloads) payload->clear_write();
     }
     void capture(const void * attr, RootCodec & codec) override {
         const auto & src = *static_cast<const Variant *>(attr);
-        index = static_cast<std::uint32_t>(src.index());
-        if(index == 0) return;
+        writeIndex.push_back(static_cast<std::uint32_t>(src.index()));
         capture_alt(src, codec, std::make_index_sequence<std::variant_size<Variant>::value>{});
     }
-    void restore(void * attr, RootCodec & codec) override {
+    void append_default() override {
+        writeIndex.push_back(0);
+        for(auto & payload : payloads) payload->append_default();
+    }
+    void restore_at(std::size_t index, void * attr, RootCodec & codec) override {
         auto & dest = *static_cast<Variant *>(attr);
-        if(index == 0) {
+        if(!readIndex || index >= readIndex->size()) {
+            raise("ROOT codec: missing union index column %s", indexName.c_str());
+        }
+        const auto alt = (*readIndex)[index];
+        if(alt == 0) {
             dest = std::monostate{};
             return;
         }
-        restore_alt(dest, codec, std::make_index_sequence<std::variant_size<Variant>::value>{});
+        restore_alt(dest, index, alt, codec, std::make_index_sequence<std::variant_size<Variant>::value>{});
     }
 
 private:
@@ -947,21 +1014,24 @@ private:
 
     template<std::size_t... I>
     void capture_alt(const Variant & src, RootCodec & codec, std::index_sequence<I...>) {
-        ((I == src.index() && I != 0
-            ? (payloads[I - 1]->capture(&std::get<I>(src), codec), true)
-            : false), ...);
+        ((I == 0
+            ? false
+            : (I == src.index()
+                ? (payloads[I - 1]->capture(&std::get<I>(src), codec), true)
+                : (payloads[I - 1]->append_default(), false))), ...);
     }
 
     template<std::size_t... I>
-    void restore_alt(Variant & dest, RootCodec & codec, std::index_sequence<I...>) {
+    void restore_alt(Variant & dest, std::size_t index, std::uint32_t alt,
+                     RootCodec & codec, std::index_sequence<I...>) {
         bool matched = false;
-        ((I == index && I != 0
+        ((I == alt && I != 0
             ? (dest.template emplace<I>(),
-               payloads[I - 1]->restore(&std::get<I>(dest), codec),
+               payloads[I - 1]->restore_at(index, &std::get<I>(dest), codec),
                matched = true)
             : false), ...);
         if(!matched) {
-            raise("ROOT codec: union index %u is out of range", index);
+            raise("ROOT codec: union index %u is out of range", alt);
         }
     }
 };
@@ -982,6 +1052,9 @@ std::unique_ptr<root_detail::FieldIO> RootCodec::make_field(const char * name) {
         return std::make_unique<root_detail::VectorField<U>>(name);
     } else if constexpr(std::is_array<U>::value) {
         using Elem = typename std::remove_extent<U>::type;
+        if constexpr(!std::is_arithmetic<Elem>::value) {
+            raise("ROOT codec: array field %s needs arithmetic elements", name);
+        }
         return std::make_unique<root_detail::ArrayField<Elem, std::extent<U>::value>>(name);
     } else if constexpr(detail::is_variant<U>::value) {
         return std::make_unique<root_detail::UnionField<U>>(name);
