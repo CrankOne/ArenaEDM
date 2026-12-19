@@ -100,3 +100,51 @@ TEST(RootIO, RoundTripsSharedHitsUnionsVectorsAndSelfRefs) {
     std::remove(rawPath.c_str());
     std::remove(nullPath.c_str());
 }
+
+TEST(RootIO, StreamsSeveralEventsFromOneFile) {
+    const std::string path = temp_root_path("stream");
+    arenaedm::edm::RootCodec codec;
+    bind_toy(codec);
+
+    {
+        arenaedm::mem::MemoryBlock block(1 << 16);
+        arenaedm::LocalMemory lmem(block);
+        codec.open_output(path);
+        for(int run = 1; run <= 2; ++run) {
+            auto event = lmem.create<toy::Event>(lmem);
+            event->run = run;
+            auto hit = lmem.create<toy::Hit>(lmem);
+            hit->id = DetKey{run};
+            hit->energy = 1.5 * run;
+            event->truth = hit;
+            event->hits.emplace(DetKey{run}, hit);
+            codec.write_event(*event);
+            lmem.reset();
+            block.reset();
+        }
+        codec.close_output();
+    }
+
+    codec.open_input(path);
+    EXPECT_EQ(codec.n_events(), 2);
+
+    arenaedm::mem::MemoryBlock block(1 << 16);
+    arenaedm::LocalMemory lmem(block);
+    auto first = codec.read_event<toy::Event>(lmem);
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->run, 1);
+    EXPECT_DOUBLE_EQ(first->truth->energy, 1.5);
+
+    lmem.reset();
+    block.reset();
+    auto second = codec.read_event<toy::Event>(lmem);
+    ASSERT_TRUE(second);
+    EXPECT_EQ(second->run, 2);
+    EXPECT_DOUBLE_EQ(second->truth->energy, 3.0);
+
+    lmem.reset();
+    block.reset();
+    EXPECT_FALSE(codec.read_event<toy::Event>(lmem));
+    codec.close_input();
+    std::remove(path.c_str());
+}

@@ -89,113 +89,256 @@ public:
         _states[ops.name].name = ops.name;
     }
 
-    /// Writes the reachable graph rooted at `root` to a new ROOT file.
+    /// Writes one reachable graph to a new ROOT file. Equivalent to
+    /// open_output(), write_event(), close_output().
     template<typename Root>
     void write(const std::string & path, Root & root) {
-        _writeIDs.clear();
-        _writeObjects.clear();
-        _writeOrder.clear();
-        collect_one(root);
-
-        root_io::Meta meta;
-        meta.rootType = Traits<Root>::typeName;
-        meta.rootID = id_of(root);
-        meta.types = _writeOrder;
-
-        TFile * file = root_io::open_create(path.c_str());
+        open_output(path);
         try {
-            root_io::write_meta(*file, meta);
-            file->cd();
-            for(const auto & typeName : _writeOrder) {
-                TypeState & state = _states[typeName];
-                state.reset_write();
-                // One tree per type. Rows keep object identity so later refs
-                // can be restored without nesting the ROOT objects.
-                state.tree = new TTree(typeName.c_str(), typeName.c_str());
-                state.tree->Branch("arenaedm_id", &state.id);
-                const auto & ops = require_ops(typeName);
-                for(const void * ptr : _writeObjects[typeName]) {
-                    state.id = _writeIDs[typeName][ptr];
-                    ops.write_row(*this, ptr, *state.tree, state);
-                    state.tree->Fill();
-                }
-                state.tree->Write();
-            }
+            write_event(root);
+            close_output();
         } catch(...) {
-            root_io::close_file(file);
+            close_output();
             throw;
         }
-        root_io::close_file(file);
     }
 
-    /// Reads a ROOT file produced by write() into `lmem` and returns the root.
+    /// Reads the first event of a ROOT file produced by write() or the
+    /// streaming writer. Equivalent to open_input(), read_event(), close_input().
     template<typename Root>
     mem::Ref<Root> read(const std::string & path, LocalMemory & lmem) {
-        _readObjects.clear();
-        clear_root_maps();
-        for(auto & entry : _states) entry.second.reset_read();
-
-        TFile * file = root_io::open_read(path.c_str());
+        open_input(path);
         try {
-            const auto meta = root_io::read_meta(*file);
-            if(meta.rootType != Traits<Root>::typeName) {
-                raise("ROOT codec: root type %s does not match %s",
-                      meta.rootType.c_str(), Traits<Root>::typeName);
+            auto result = read_event<Root>(lmem);
+            close_input();
+            if(!result) {
+                raise("ROOT codec: file %s contains no events", path.c_str());
             }
-
-            struct Pending {
-                std::string type;
-                ObjectID id;
-                void * ptr;
-                Long64_t entry;
-            };
-            std::vector<Pending> pending;
-
-            // First pass creates every object and records its ID. Field
-            // restore happens later so a ref may point at a row that appears
-            // after the object that holds it.
-            for(const auto & typeName : meta.types) {
-                const auto & ops = require_ops(typeName);
-                TypeState & state = _states[typeName];
-                state.tree = root_io::require_tree(*file, typeName.c_str());
-                state.tree->SetBranchAddress("arenaedm_id", &state.id);
-                ops.bind_read(*this, *state.tree, state);
-                const Long64_t n = state.tree->GetEntries();
-                for(Long64_t i = 0; i < n; ++i) {
-                    if(state.tree->GetEntry(i) <= 0) {
-                        raise("ROOT codec: cannot read %s entry %lld",
-                              typeName.c_str(), static_cast<long long>(i));
-                    }
-                    ops.create(*this, lmem, state.id);
-                    pending.push_back(Pending{
-                            typeName, state.id,
-                            _readObjects[typeName][state.id], i});
-                }
-            }
-
-            for(const auto & item : pending) {
-                TypeState & state = _states[item.type];
-                if(state.tree->GetEntry(item.entry) <= 0) {
-                    raise("ROOT codec: cannot refill %s entry %lld",
-                          item.type.c_str(),
-                          static_cast<long long>(item.entry));
-                }
-                require_ops(item.type).read_row(*this, item.ptr, state, lmem);
-            }
-
-            auto result = find_root<Root>(meta.rootID);
-            root_io::close_file(file);
             return result;
         } catch(...) {
-            root_io::close_file(file);
+            close_input();
             throw;
+        }
+    }
+
+    /// Opens `path` for a sequence of events. Trees stay in the file until
+    /// close_output() so later events can append rows.
+    void open_output(const std::string & path) {
+        close_output();
+        close_input();
+        _file = root_io::open_create(path.c_str());
+        _file->cd();
+        _eventIndex = new TTree("arenaedm_events", "arenaedm_events");
+        _eventIndex->Branch("root_id", &_rootIDBuf);
+        _nEvents = 0;
+        _writing = true;
+        _rootType.clear();
+        _fileTypes.clear();
+        _writeOrder.clear();
+        for(auto & entry : _states) entry.second.reset_write();
+    }
+
+    /// Appends one event. Object IDs restart at 1 for every event.
+    template<typename Root>
+    void write_event(Root & root) {
+        if(!_writing || !_file) {
+            raise("ROOT codec: output file is not open");
+        }
+        _writeIDs.clear();
+        _writeObjects.clear();
+        collect_one(root);
+
+        if(_rootType.empty()) {
+            _rootType = Traits<Root>::typeName;
+        } else if(_rootType != Traits<Root>::typeName) {
+            raise("ROOT codec: root type %s does not match %s",
+                  Traits<Root>::typeName, _rootType.c_str());
+        }
+
+        _file->cd();
+        for(const auto & typeName : _writeOrder) {
+            TypeState & state = ensure_write_tree(typeName);
+            const auto & ops = require_ops(typeName);
+            auto objects = _writeObjects.find(typeName);
+            if(objects == _writeObjects.end()) continue;
+            for(const void * ptr : objects->second) {
+                state.id = _writeIDs[typeName][ptr];
+                state.eventNo = static_cast<std::uint32_t>(_nEvents);
+                ops.write_row(*this, ptr, *state.tree, state);
+                state.tree->Fill();
+            }
+        }
+        _rootIDBuf = id_of(root);
+        _eventIndex->Fill();
+        ++_nEvents;
+        if(std::find(_fileTypes.begin(), _fileTypes.end(), _rootType) == _fileTypes.end()) {
+            _fileTypes.push_back(_rootType);
+        }
+        for(const auto & typeName : _writeOrder) {
+            if(std::find(_fileTypes.begin(), _fileTypes.end(), typeName) == _fileTypes.end()) {
+                _fileTypes.push_back(typeName);
+            }
+        }
+    }
+
+    /// Writes metadata and trees, then closes the output file.
+    void close_output() {
+        if(!_writing) return;
+        try {
+            if(_file) {
+                _file->cd();
+                if(_eventIndex) _eventIndex->Write();
+                for(const auto & typeName : _fileTypes) {
+                    auto it = _states.find(typeName);
+                    if(it != _states.end() && it->second.tree) {
+                        it->second.tree->Write();
+                    }
+                }
+                root_io::Meta meta;
+                meta.rootType = _rootType;
+                meta.rootID = _rootIDBuf;
+                meta.types = _fileTypes;
+                meta.nEvents = _nEvents;
+                root_io::write_meta(*_file, meta);
+            }
+        } catch(...) {
+            root_io::close_file(_file);
+            _file = nullptr;
+            _eventIndex = nullptr;
+            _writing = false;
+            throw;
+        }
+        root_io::close_file(_file);
+        _file = nullptr;
+        _eventIndex = nullptr;
+        _writing = false;
+    }
+
+    /// Opens `path` and binds the per-type trees for sequential event reads.
+    void open_input(const std::string & path) {
+        close_output();
+        close_input();
+        _file = root_io::open_read(path.c_str());
+        try {
+            const auto meta = root_io::read_meta(*_file);
+            _rootType = meta.rootType;
+            _fileTypes = meta.types;
+            _nEvents = meta.nEvents;
+            _nextEvent = 0;
+            _eventIndex = root_io::require_tree(*_file, "arenaedm_events");
+            _eventIndex->SetBranchAddress("root_id", &_rootIDBuf);
+            for(const auto & typeName : _fileTypes) {
+                const auto & ops = require_ops(typeName);
+                TypeState & state = _states[typeName];
+                state.reset_read();
+                state.tree = root_io::require_tree(*_file, typeName.c_str());
+                state.tree->SetBranchAddress("arenaedm_id", &state.id);
+                state.tree->SetBranchAddress("arenaedm_event", &state.eventNo);
+                ops.bind_read(*this, *state.tree, state);
+                state.nextEntry = 0;
+            }
+            _reading = true;
+        } catch(...) {
+            root_io::close_file(_file);
+            _file = nullptr;
+            _eventIndex = nullptr;
+            throw;
+        }
+    }
+
+    int n_events() const { return _nEvents; }
+
+    /// Reads the next event into `lmem`. Returns a null Ref after the last event.
+    ///
+    /// The caller must reset the memory block between events if the previous
+    /// graph should be discarded. Object IDs are local to the event being read.
+    template<typename Root>
+    mem::Ref<Root> read_event(LocalMemory & lmem) {
+        if(!_reading || !_file) {
+            raise("ROOT codec: input file is not open");
+        }
+        if(_rootType != Traits<Root>::typeName) {
+            raise("ROOT codec: root type %s does not match %s",
+                  _rootType.c_str(), Traits<Root>::typeName);
+        }
+        if(_nextEvent >= _nEvents) return {};
+
+        _readObjects.clear();
+        clear_root_maps();
+
+        if(_eventIndex->GetEntry(_nextEvent) <= 0) {
+            raise("ROOT codec: cannot read event index %d", _nextEvent);
+        }
+
+        struct Pending {
+            std::string type;
+            ObjectID id;
+            void * ptr;
+            Long64_t entry;
+        };
+        std::vector<Pending> pending;
+
+        // First pass creates every object of this event. Field restore happens
+        // later so a ref may point at a row that appears after its owner.
+        for(const auto & typeName : _fileTypes) {
+            const auto & ops = require_ops(typeName);
+            TypeState & state = _states[typeName];
+            const Long64_t n = state.tree->GetEntries();
+            while(state.nextEntry < n) {
+                if(state.tree->GetEntry(state.nextEntry) <= 0) {
+                    raise("ROOT codec: cannot read %s entry %lld",
+                          typeName.c_str(),
+                          static_cast<long long>(state.nextEntry));
+                }
+                if(static_cast<int>(state.eventNo) != _nextEvent) break;
+                ops.create(*this, lmem, state.id);
+                pending.push_back(Pending{
+                        typeName, state.id,
+                        _readObjects[typeName][state.id],
+                        state.nextEntry});
+                ++state.nextEntry;
+            }
+        }
+
+        for(const auto & item : pending) {
+            TypeState & state = _states[item.type];
+            if(state.tree->GetEntry(item.entry) <= 0) {
+                raise("ROOT codec: cannot refill %s entry %lld",
+                      item.type.c_str(),
+                      static_cast<long long>(item.entry));
+            }
+            require_ops(item.type).read_row(*this, item.ptr, state, lmem);
+        }
+
+        auto result = find_root<Root>(_rootIDBuf);
+        ++_nextEvent;
+        // Pools keep the objects alive. Drop the codec's extra Refs so a later
+        // LocalMemory reset cannot leave dangling identities in this codec.
+        clear_root_maps();
+        return result;
+    }
+
+    void close_input() {
+        if(!_reading && !_file) return;
+        if(_reading) {
+            root_io::close_file(_file);
+            _file = nullptr;
+            _eventIndex = nullptr;
+            _reading = false;
         }
     }
 
     RootCodec() = default;
     RootCodec(const RootCodec &) = delete;
     RootCodec & operator=(const RootCodec &) = delete;
-    ~RootCodec() { clear_root_maps(); }
+    ~RootCodec() {
+        try {
+            close_output();
+        } catch(...) {
+        }
+        close_input();
+        clear_root_maps();
+    }
 
 private:
     /// Per-type TTree, object-id buffer, and field buffers.
@@ -203,17 +346,23 @@ private:
         std::string name;
         TTree * tree = nullptr;
         std::uint32_t id = 0;
+        std::uint32_t eventNo = 0;
+        Long64_t nextEntry = 0;
         std::unordered_map<std::string, std::unique_ptr<root_detail::FieldIO>> fields;
 
         void reset_write() {
             tree = nullptr;
             id = 0;
+            eventNo = 0;
+            nextEntry = 0;
             fields.clear();
         }
 
         void reset_read() {
             tree = nullptr;
             id = 0;
+            eventNo = 0;
+            nextEntry = 0;
             fields.clear();
         }
 
@@ -244,6 +393,15 @@ private:
     std::unordered_map<std::type_index, void *> _roots;
     std::vector<void (*)(void *)> _rootDeleters;
     std::vector<void *> _rootMaps;
+    TFile * _file = nullptr;
+    TTree * _eventIndex = nullptr;
+    std::uint32_t _rootIDBuf = 0;
+    int _nEvents = 0;
+    int _nextEvent = 0;
+    bool _writing = false;
+    bool _reading = false;
+    std::string _rootType;
+    std::vector<std::string> _fileTypes;
 
     const TypeOps & require_ops(const std::string & name) const {
         auto it = _ops.find(name);
@@ -276,6 +434,20 @@ private:
             _writeOrder.push_back(typeName);
         }
         return id;
+    }
+
+    /// Creates the per-type tree on first use and keeps it for later events.
+    TypeState & ensure_write_tree(const std::string & typeName) {
+        TypeState & state = _states[typeName];
+        if(!state.tree) {
+            state.name = typeName;
+            // One tree per type. arenaedm_event groups rows of the same event;
+            // arenaedm_id restores shared identity inside that event.
+            state.tree = new TTree(typeName.c_str(), typeName.c_str());
+            state.tree->Branch("arenaedm_id", &state.id);
+            state.tree->Branch("arenaedm_event", &state.eventNo);
+        }
+        return state;
     }
 
     /// Walks refs and collections so every reachable compound gets an ID.

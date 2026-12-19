@@ -17,6 +17,8 @@ struct Meta {
     std::string rootType;
     ObjectID rootID = kNullID;
     std::vector<std::string> types;
+    /// Number of events stored in the file. One-shot write() stores 1.
+    int nEvents = 1;
 };
 
 /// Opens `path` for writing and replaces any existing file.

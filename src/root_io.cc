@@ -18,7 +18,9 @@ constexpr const char * kVersionName = "arenaedm_version";
 constexpr const char * kRootTypeName = "arenaedm_root_type";
 constexpr const char * kRootIDName = "arenaedm_root_id";
 constexpr const char * kTypesName = "arenaedm_types";
-constexpr int kFormatVersion = 1;
+constexpr const char * kNEventsName = "arenaedm_nevents";
+// Version 2 adds the event count and per-row arenaedm_event index.
+constexpr int kFormatVersion = 2;
 
 TObjString * require_string(TFile & file, const char * name) {
     auto * obj = dynamic_cast<TObjString *>(file.Get(name));
@@ -72,6 +74,8 @@ void write_meta(TFile & file, const Meta & meta) {
     }
     TObjString types(joined.c_str());
     types.Write(kTypesName);
+    TParameter<int> nEvents(kNEventsName, meta.nEvents);
+    nEvents.Write();
 }
 
 Meta read_meta(TFile & file) {
@@ -106,6 +110,15 @@ Meta read_meta(TFile & file) {
         }
     }
     if(!current.empty()) meta.types.push_back(current);
+
+    auto * nEvents = dynamic_cast<TParameter<int> *>(file.Get(kNEventsName));
+    if(!nEvents) {
+        raise("ROOT codec: missing metadata %s", kNEventsName);
+    }
+    meta.nEvents = nEvents->GetVal();
+    if(meta.nEvents < 0) {
+        raise("ROOT codec: negative event count");
+    }
     return meta;
 }
 

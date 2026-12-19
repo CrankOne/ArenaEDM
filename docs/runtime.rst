@@ -71,6 +71,9 @@ library stays C++17. The ROOT codec target compiles as C++20 because this
 ROOT distribution requires it.
 
 ``RootCodec`` writes one ``TTree`` per compound type. Each row stores
-``arenaedm_id`` and the object fields. References are IDs, so shared hits
-and self-references keep identity. Include ``arenaedm/io/root_codec.hh``
-and link ``ArenaEDM::arenaedm_root``.
+``arenaedm_id``, ``arenaedm_event``, and the object fields. References are
+IDs, so shared hits and self-references keep identity. ``write()`` and
+``read()`` store or restore one event. ``open_output()`` / ``write_event()``
+and ``open_input()`` / ``read_event()`` keep a file open for a sequence of
+events. Include ``arenaedm/io/root_codec.hh`` and link
+``ArenaEDM::arenaedm_root``.
