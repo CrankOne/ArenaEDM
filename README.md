@@ -44,11 +44,14 @@ because this ROOT distribution requires it.
 
 ```
 python3 -m pip install -e ./python
-arenaedm generate --root Event --namespace arenaedm::toy toy/event.yaml
+arenaedm validate --root Event --namespace arenaedm::toy docs/examples/toy-event.yaml
+arenaedm generate --root Event --namespace arenaedm::toy --output-dir out docs/examples/toy-event.yaml
+arenaedm dump --root Event --namespace arenaedm::toy -o model.json docs/examples/toy-event.yaml
 ```
 
 `--root` and `--namespace` are required. `--namespace ns1::ns2` means nested
-namespaces.
+namespaces. Input files may be given in any order. `--template-dir` selects
+user templates; the default set is `generic`.
 
 ## Layout
 

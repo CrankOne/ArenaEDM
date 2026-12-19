@@ -17,3 +17,6 @@ arenaedm = "arenaedm.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
+
+[tool.setuptools.package-data]
+arenaedm = ["templates/generic/*.j2", "templates/generic/manifest.json"]

@@ -12,7 +12,9 @@
  * ```
  *
  * The callback `m` receives `(index, name, cppType, staticSize, doc)`.
- * `staticSize` is empty or a C array suffix such as `[3]`.
+ * `cppType` may contain commas and is then parenthesized, for example
+ * `(::arenaedm::mem::Ref<Hit>)`. `staticSize` is empty or a C array
+ * suffix such as `[3]`.
  *
  * Traits and visitors expand the same macro. Nested traits tables are not
  * required for field iteration.

@@ -1,13 +1,19 @@
-"""ArenaEDM generator CLI skeleton.
+"""ArenaEDM generator CLI.
 
-`--root` and `--namespace` are required. Generation itself is not implemented
-in this skeleton.
+`--root` and `--namespace` are required. `--namespace ns1::ns2` means nested
+namespaces.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+from pathlib import Path
+
+from arenaedm.errors import ArenaEDMError
+from arenaedm.generate import render_model
+from arenaedm.resolve import load_model
 
 
 def parse_namespace(value: str) -> list[str]:
@@ -38,6 +44,7 @@ def build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--templates", default="generic")
     gen.add_argument("--template-dir")
     gen.add_argument("--output-dir", default=".")
+    gen.add_argument("--stem", help="Output file stem; defaults to the root type name")
 
     val = sub.add_parser("validate", help="Validate YAML schemas")
     add_common(val)
@@ -52,11 +59,34 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    sys.stderr.write(
-        "arenaedm %s: generator is not implemented in this skeleton\n"
-        % args.command
-    )
-    return 2
+    try:
+        model = load_model(args.inputs, args.root, args.namespace)
+        if args.command == "validate":
+            sys.stdout.write(
+                "validated %d type(s), root %s, namespace %s\n"
+                % (len(model["types"]), model["root"], model["namespace_cpp"])
+            )
+            return 0
+        if args.command == "dump":
+            Path(args.output).write_text(json.dumps(model, indent=2, sort_keys=True) + "\n")
+            return 0
+        if args.templates != "generic" and not args.template_dir:
+            raise ArenaEDMError(
+                "unknown template set %r; use --templates generic or --template-dir"
+                % args.templates
+            )
+        written = render_model(
+            model,
+            output_dir=args.output_dir,
+            template_dir=args.template_dir,
+            stem=args.stem,
+        )
+        for path in written:
+            sys.stdout.write("wrote %s\n" % path)
+        return 0
+    except ArenaEDMError as exc:
+        sys.stderr.write("arenaedm: %s\n" % exc)
+        return 1
 
 
 if __name__ == "__main__":

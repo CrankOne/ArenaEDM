@@ -50,5 +50,6 @@ A generated type publishes a one-level field list:
        m(0, energy, double, "", "deposited energy") \\
        m(1, time,   float,  "", "hit time")
 
-``m`` receives ``(index, name, cppType, staticSize, doc)``. Traits expand
-the same macro through ``_M_arenaedm_traits_visit()``.
+``m`` receives ``(index, name, cppType, staticSize, doc)``. A ``cppType``
+that contains commas is parenthesized. Traits expand the same macro
+through ``_M_arenaedm_traits_visit()``.
