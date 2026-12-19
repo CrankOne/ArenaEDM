@@ -12,3 +12,6 @@
 #include "arenaedm/edm/reset.hh"
 #include "arenaedm/edm/xmacro.hh"
 #include "arenaedm/edm/traits.hh"
+#include "arenaedm/edm/identity.hh"
+#include "arenaedm/edm/visit.hh"
+#include "arenaedm/edm/memory_codec.hh"

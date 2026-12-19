@@ -9,6 +9,7 @@ add_executable(arenaedm-unittests
     cpp/test_mapping.cc
     cpp/test_reset.cc
     cpp/test_xmacro.cc
+    cpp/test_visitor.cc
 )
 target_link_libraries(arenaedm-unittests
     PRIVATE

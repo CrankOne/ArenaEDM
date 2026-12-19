@@ -57,7 +57,7 @@ user templates; the default set is `generic`.
 
 - `include/arenaedm/` — public C++ headers
 - `include/arenaedm/mem/` — `Ref`, `MemoryBlock`, pools, map traits
-- `include/arenaedm/edm/` — reset helpers, one-level X-macros, traits
+- `include/arenaedm/edm/` — reset helpers, one-level X-macros, traits, visitor I/O
 - `src/` — library sources
 - `python/` — optional generator package
 - `templates/` — generic C++ templates

@@ -53,3 +53,12 @@ A generated type publishes a one-level field list:
 ``m`` receives ``(index, name, cppType, staticSize, doc)``. A ``cppType``
 that contains commas is parenthesized. Traits expand the same macro
 through ``_M_arenaedm_traits_visit()``.
+
+Visitor I/O
+-----------
+
+The static visitor walks a compound through ``Traits<T>::for_each_attr``.
+It records identity for shared refs, stores collections as keys plus IDs
+or values, and writes union discriminants. ``MemoryCodec`` is the
+in-memory collection-plus-ID backend used by unit tests. On-disk codecs
+remain optional and are added separately.
