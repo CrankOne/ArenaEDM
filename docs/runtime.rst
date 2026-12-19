@@ -58,6 +58,7 @@ Visitor I/O
 -----------
 
 The static visitor walks a compound through ``Traits<T>::for_each_attr``.
+Each field callback receives the X-macro index and a readable label.
 It records identity for shared refs, stores collections as keys plus IDs
 or values, and writes union discriminants. ``MemoryCodec`` is the
 in-memory collection-plus-ID backend used by unit tests.
@@ -72,8 +73,9 @@ ROOT distribution requires it.
 
 ``RootCodec`` writes one collection per compound type. Each TTree row or
 RNTuple entry is one event. ``arenaedm_ids`` lists the object IDs of that
-type, and every field is a column with one value per object. The reader
-creates every object of a type, keeps the pointer, then restores fields.
+type, and every field is a column with one value per object. TFile keeps
+the readable field names. The reader restores fields by X-macro index.
+The reader creates every object of a type, keeps the pointer, then restores fields.
 References are IDs, so shared hits and self-references keep identity.
 Per-event identity tables and the restore list allocate from a
 ``MemoryBlock`` owned by the codec. The map objects themselves are

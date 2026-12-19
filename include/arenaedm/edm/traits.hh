@@ -29,7 +29,11 @@ struct CallableTraits : CallableTraitsDefault {};
 }  // namespace arenaedm
 
 /// Field callback used while expanding Traits::for_each_attr.
+///
+/// The visitor receives the X-macro index, a readable label, and the field.
+/// ROOT restore uses the index. TFile branches still use the label.
 #define _M_arenaedm_traits_visit(index, name, cppType, staticSize, doc)        \
     callable(                                                                  \
+        index,                                                                 \
         ::arenaedm::edm::CallableTraits<CallableT>::attr_id(index, #name),     \
         obj.name);

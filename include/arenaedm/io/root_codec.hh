@@ -256,7 +256,9 @@ public:
                     if(!state.writer) ensure_writer(state);
                     *state.writeIDsField = state.writeIDs;
                     *state.writeEventField = state.eventNo;
-                    for(auto & field : state.fields) field.second->publish_write();
+                    for(auto & field : state.fields) {
+                        if(field) field->publish_write();
+                    }
                     state.writer->Fill();
                 }
             }
@@ -486,8 +488,10 @@ public:
             if(_format == RootFormat::RNTuple && !state.fieldsLoaded) {
                 try {
                     for(auto & field : state.fields) {
-                        field.second->load_read(
-                                static_cast<std::uint64_t>(state.nextEntry - 1));
+                        if(field) {
+                            field->load_read(
+                                    static_cast<std::uint64_t>(state.nextEntry - 1));
+                        }
                     }
                 } catch(const ROOT::RException & ex) {
                     root_detail::raise_root(ex);
@@ -552,7 +556,9 @@ private:
         std::uint32_t eventNo = 0;
         Long64_t nextEntry = 0;
         bool fieldsLoaded = false;
-        std::unordered_map<std::string, std::unique_ptr<root_detail::FieldIO>> fields;
+        // Slot `i` is the X-macro field index. TFile still stores the readable
+        // field name on the branch or RNTuple column.
+        std::vector<std::unique_ptr<root_detail::FieldIO>> fields;
 
         void reset_write() {
             // Views and field buffers borrow the reader or writer, so they
@@ -579,15 +585,17 @@ private:
 
         void clear_columns() {
             writeIDs.clear();
-            for(auto & field : fields) field.second->clear_write();
+            for(auto & field : fields) {
+                if(field) field->clear_write();
+            }
         }
 
-        root_detail::FieldIO & field(const std::string & name) {
-            auto it = fields.find(name);
-            if(it == fields.end()) {
-                raise("ROOT codec: missing field buffer %s", name.c_str());
+        root_detail::FieldIO & field(int index) {
+            if(index < 0 || static_cast<std::size_t>(index) >= fields.size()
+                    || !fields[static_cast<std::size_t>(index)]) {
+                raise("ROOT codec: missing field buffer %d", index);
             }
-            return *it->second;
+            return *fields[static_cast<std::size_t>(index)];
         }
     };
 
@@ -754,7 +762,9 @@ private:
         // hold one value per object of this type.
         state.writeIDsField = model->MakeField<std::vector<std::uint32_t>>("arenaedm_ids");
         state.writeEventField = model->MakeField<std::uint32_t>("arenaedm_event");
-        for(auto & field : state.fields) field.second->attach_write(*model);
+        for(auto & field : state.fields) {
+            if(field) field->attach_write(*model);
+        }
         state.writer = ROOT::RNTupleWriter::Append(
                 std::move(model), state.name, *_file);
     }
@@ -875,15 +885,15 @@ private:
     struct CollectVisitor {
         RootCodec & codec;
         template<typename T>
-        void operator()(const char *, T & attr) { codec.collect_attr(attr); }
+        void operator()(int, const char *, T & attr) { codec.collect_attr(attr); }
     };
 
     struct WriteVisitor {
         RootCodec & codec;
         TypeState & state;
         template<typename T>
-        void operator()(const char * name, T & attr) {
-            codec.capture_attr(name, attr, state);
+        void operator()(int index, const char * name, T & attr) {
+            codec.capture_attr(index, name, attr, state);
         }
     };
 
@@ -891,8 +901,8 @@ private:
         RootCodec & codec;
         TypeState & state;
         template<typename T>
-        void operator()(const char * name, T & attr) {
-            codec.ensure_field(name, attr, state, true);
+        void operator()(int index, const char * name, T & attr) {
+            codec.ensure_field(index, name, attr, state, true);
         }
     };
 
@@ -901,29 +911,35 @@ private:
         TypeState & state;
         std::size_t index;
         template<typename T>
-        void operator()(const char * name, T & attr) {
-            state.field(name).restore_at(index, &attr, codec);
+        void operator()(int fieldIndex, const char *, T & attr) {
+            // Restore by X-macro index. The readable name is used only when
+            // the field columns are first bound.
+            state.field(fieldIndex).restore_at(index, &attr, codec);
         }
     };
 
     template<typename T>
-    void capture_attr(const char * name, T & attr, TypeState & state) {
-        root_detail::FieldIO & field = ensure_field(name, attr, state, false);
+    void capture_attr(int index, const char * name, T & attr, TypeState & state) {
+        root_detail::FieldIO & field = ensure_field(index, name, attr, state, false);
         field.capture(&attr, *this);
     }
 
     template<typename T>
-    root_detail::FieldIO & ensure_field(const char * name, T &, TypeState & state,
-                                       bool reading) {
-        auto it = state.fields.find(name);
-        if(it == state.fields.end()) {
+    root_detail::FieldIO & ensure_field(int index, const char * name, T &,
+                                       TypeState & state, bool reading) {
+        if(index < 0) {
+            raise("ROOT codec: field index %d is negative", index);
+        }
+        const auto slot = static_cast<std::size_t>(index);
+        if(slot >= state.fields.size()) state.fields.resize(slot + 1);
+        if(!state.fields[slot]) {
             if(!reading && _format == RootFormat::RNTuple && state.writer) {
                 raise("ROOT codec: field %s appeared after the RNTuple schema was frozen",
                       name);
             }
             auto field = make_field<detail::bare<T>>(name);
             root_detail::FieldIO & ref = *field;
-            state.fields.emplace(name, std::move(field));
+            state.fields[slot] = std::move(field);
             if(reading) {
                 if(_format == RootFormat::TTree) ref.bind_read_tree(*state.tree);
                 else ref.bind_read(*state.reader);
@@ -932,7 +948,7 @@ private:
             }
             return ref;
         }
-        return *it->second;
+        return *state.fields[slot];
     }
 
 public:

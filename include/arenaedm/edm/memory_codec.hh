@@ -277,14 +277,14 @@ private:
     struct CollectVisitor {
         MemoryCodec & codec;
         template<typename T>
-        void operator()(const char *, T & attr) { codec.collect_attr(attr); }
+        void operator()(int, const char *, T & attr) { codec.collect_attr(attr); }
     };
 
     struct WriteVisitor {
         MemoryCodec & codec;
         Buffer & out;
         template<typename T>
-        void operator()(const char *, T & attr) { codec.write_attr(attr, out); }
+        void operator()(int, const char *, T & attr) { codec.write_attr(attr, out); }
     };
 
     struct SkipVisitor {
@@ -292,7 +292,7 @@ private:
         const Buffer & in;
         std::size_t & pos;
         template<typename T>
-        void operator()(const char *, T & attr) { codec.skip_attr(attr, in, pos); }
+        void operator()(int, const char *, T & attr) { codec.skip_attr(attr, in, pos); }
     };
 
     struct FillVisitor {
@@ -301,7 +301,7 @@ private:
         std::size_t & pos;
         LocalMemory & lmem;
         template<typename T>
-        void operator()(const char *, T & attr) { codec.fill_attr(attr, in, pos, lmem); }
+        void operator()(int, const char *, T & attr) { codec.fill_attr(attr, in, pos, lmem); }
     };
 
     template<typename T>
