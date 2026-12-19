@@ -1,0 +1,15 @@
+/build/
+/build-*/
+/.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.so
+*.a
+*.o
+CMakeCache.txt
+CMakeFiles/
+compile_commands.json
+.pytest_cache/
+*.root
+.DS_Store

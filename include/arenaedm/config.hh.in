@@ -1,0 +1,19 @@
+#pragma once
+
+#define ARENAEDM_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
+#define ARENAEDM_VERSION_MINOR @PROJECT_VERSION_MINOR@
+#define ARENAEDM_VERSION_PATCH @PROJECT_VERSION_PATCH@
+#define ARENAEDM_VERSION_STRING "@PROJECT_VERSION@"
+
+// C++17 is the library baseline. C++20 is the later goal.
+#if defined(__cplusplus) && __cplusplus >= 201703L
+#   define ARENAEDM_HAS_CXX17 1
+#else
+#   define ARENAEDM_HAS_CXX17 0
+#endif
+
+#if defined(__cpp_lib_format) && __cpp_lib_format >= 201907L
+#   define ARENAEDM_HAS_STD_FORMAT 1
+#else
+#   define ARENAEDM_HAS_STD_FORMAT 0
+#endif

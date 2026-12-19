@@ -1,0 +1,48 @@
+# ArenaEDM
+
+Standalone event-data model runtime and optional generator.
+
+The C++ library is what applications link to allocate, walk, and later
+serialize generated EDMs. Event-structure generation is optional: a tree that
+already has generated sources only needs the C++ library.
+
+## Build the library
+
+```
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+On-disk codecs are off by default. The core library builds with no ROOT,
+Avro, or HDF5.
+
+ROOT I/O, when enabled:
+
+```
+source ~/sw/bin/thisroot.sh
+cmake -S . -B build -DARENAEDM_WITH_ROOT=ON -DCMAKE_PREFIX_PATH=$HOME/sw
+cmake --build build
+```
+
+The core library is C++17. A ROOT-enabled codec target may compile as C++20
+because this ROOT distribution requires it.
+
+## Optional generator
+
+```
+python3 -m pip install -e ./python
+arenaedm generate --root Event --namespace arenaedm::toy toy/event.yaml
+```
+
+`--root` and `--namespace` are required. `--namespace ns1::ns2` means nested
+namespaces.
+
+## Layout
+
+- `include/arenaedm/` — public C++ headers
+- `src/` — library sources
+- `python/` — optional generator package
+- `templates/` — generic C++ templates
+- `tests/` — unit tests and toy schemas
+- `docs/` — schema and syntax notes
