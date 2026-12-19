@@ -2,12 +2,17 @@
 
 /// Optional ROOT backend for the collection-plus-ID visitor model.
 ///
-/// The file stores one RNTuple per compound type. Each entry is one event:
-/// `arenaedm_ids` holds the object IDs of that type, and every field is a
-/// column with one value per object. References are object IDs, not nested
-/// ROOT objects, so shared hits and self-references keep identity.
-/// Collections store keys and either values or IDs. Unions store the active
-/// alternative index and the payload of that alternative.
+/// Both ROOT layouts store one collection per compound type. Each TTree row
+/// or RNTuple entry is one event: `arenaedm_ids` holds the object IDs of that
+/// type, and every field is a column with one value per object. References
+/// are object IDs, not nested ROOT objects, so shared hits and
+/// self-references keep identity. Collections store keys and either values or
+/// IDs. Unions store the active alternative index and the payload of that
+/// alternative.
+///
+/// The visitor walk and column buffers are shared. `set_format()` chooses
+/// TTree or RNTuple for writing. Readers pick the layout from the file
+/// version.
 ///
 /// This header is compiled only when ARENAEDM_WITH_ROOT is on. The codec
 /// target uses C++20 because the local ROOT distribution requires it. The
@@ -32,6 +37,7 @@
 #include <ROOT/RNTupleWriter.hxx>
 #include <ROOT/RError.hxx>
 #include <TFile.h>
+#include <TTree.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -51,6 +57,12 @@ namespace edm {
 
 class RootCodec;
 
+/// Selects the ROOT collection layout used by RootCodec.
+enum class RootFormat {
+    TTree,
+    RNTuple
+};
+
 namespace root_detail {
 
 /// Type-erased column buffer for one field or union alternative.
@@ -62,6 +74,8 @@ namespace root_detail {
 /// discovered its columns.
 struct FieldIO {
     virtual ~FieldIO() = default;
+    virtual void bind_write_tree(TTree & tree) = 0;
+    virtual void bind_read_tree(TTree & tree) = 0;
     virtual void attach_write(ROOT::RNTupleModel & model) = 0;
     virtual void publish_write() = 0;
     virtual void bind_read(ROOT::RNTupleReader & reader) = 0;
@@ -141,26 +155,42 @@ public:
         }
     }
 
-    /// Opens `path` for a sequence of events. RNTuple writers stay alive until
-    /// close_output() so later events can append entries.
+    /// Chooses TTree or RNTuple for later writes. Readers ignore this and use
+    /// the format stored in the file.
+    void set_format(RootFormat format) {
+        if(_writing || _reading) {
+            raise("ROOT codec: cannot change format while a file is open");
+        }
+        _format = format;
+    }
+
+    RootFormat format() const { return _format; }
+
+    /// Opens `path` for a sequence of events. Trees or RNTuple writers stay
+    /// alive until close_output() so later events can append rows or entries.
     void open_output(const std::string & path) {
         close_output();
         close_input();
         _path = path;
         _file = root_io::open_create(path.c_str());
         _file->cd();
-        try {
-            // The event index is a small RNTuple of root object IDs, one entry
-            // per event. Type ntuples are created later, once their columns
-            // are known.
-            auto model = ROOT::RNTupleModel::Create();
-            _rootIDField = model->MakeField<std::uint32_t>("root_id");
-            _eventWriter = ROOT::RNTupleWriter::Append(
-                    std::move(model), "arenaedm_events", *_file);
-        } catch(const ROOT::RException & ex) {
-            root_io::close_file(_file);
-            _file = nullptr;
-            root_detail::raise_root(ex);
+        if(_format == RootFormat::TTree) {
+            _eventIndex = new TTree("arenaedm_events", "arenaedm_events");
+            _eventIndex->Branch("root_id", &_rootIDBuf);
+        } else {
+            try {
+                // The event index is a small RNTuple of root object IDs, one
+                // entry per event. Type ntuples are created later, once their
+                // columns are known.
+                auto model = ROOT::RNTupleModel::Create();
+                _rootIDField = model->MakeField<std::uint32_t>("root_id");
+                _eventWriter = ROOT::RNTupleWriter::Append(
+                        std::move(model), "arenaedm_events", *_file);
+            } catch(const ROOT::RException & ex) {
+                root_io::close_file(_file);
+                _file = nullptr;
+                root_detail::raise_root(ex);
+            }
         }
         _nEvents = 0;
         _writing = true;
@@ -172,9 +202,10 @@ public:
 
     /// Appends one event. Object IDs restart at 1 for every event.
     ///
-    /// Each type that has objects in this event contributes one RNTuple entry.
-    /// Field values are appended into per-event columns, then the entry is
-    /// filled once. A type with no objects in this event writes no entry.
+    /// Each type that has objects in this event contributes one TTree row or
+    /// RNTuple entry. Field values are appended into per-event columns, then
+    /// the row or entry is filled once. A type with no objects in this event
+    /// writes nothing.
     template<typename Root>
     void write_event(Root & root) {
         if(!_writing || !_file) {
@@ -198,24 +229,33 @@ public:
                 if(objects == _writeObjects.end() || objects->second.empty()) continue;
                 TypeState & state = _states[typeName];
                 state.name = typeName;
+                if(_format == RootFormat::TTree) ensure_write_tree(state);
                 state.clear_columns();
                 const auto & ops = require_ops(typeName);
                 for(const void * ptr : objects->second) {
                     state.writeIDs.push_back(_writeIDs[typeName][ptr]);
                     ops.write_row(*this, ptr, state);
                 }
-                // The first filled event of a type freezes the RNTuple schema
-                // from the columns just captured.
-                if(!state.writer) ensure_writer(state);
                 state.eventNo = static_cast<std::uint32_t>(_nEvents);
-                *state.writeIDsField = state.writeIDs;
-                *state.writeEventField = state.eventNo;
-                for(auto & field : state.fields) field.second->publish_write();
-                state.writer->Fill();
+                if(_format == RootFormat::TTree) {
+                    state.tree->Fill();
+                } else {
+                    // The first filled event of a type freezes the RNTuple
+                    // schema from the columns just captured.
+                    if(!state.writer) ensure_writer(state);
+                    *state.writeIDsField = state.writeIDs;
+                    *state.writeEventField = state.eventNo;
+                    for(auto & field : state.fields) field.second->publish_write();
+                    state.writer->Fill();
+                }
             }
             _rootIDBuf = id_of(root);
-            *_rootIDField = _rootIDBuf;
-            _eventWriter->Fill();
+            if(_format == RootFormat::TTree) {
+                _eventIndex->Fill();
+            } else {
+                *_rootIDField = _rootIDBuf;
+                _eventWriter->Fill();
+            }
         } catch(const ROOT::RException & ex) {
             root_detail::raise_root(ex);
         }
@@ -230,50 +270,53 @@ public:
         }
     }
 
-    /// Commits RNTuples, writes metadata, then closes the output file.
+    /// Commits trees or RNTuples, writes metadata, then closes the output file.
     void close_output() {
         if(!_writing) return;
         try {
-            // Writers must be destroyed before metadata keys are written so
-            // the RNTuple pages are committed into the same TFile. Field
-            // pointers borrow the writer model, so drop them first.
-            for(auto & entry : _states) {
-                entry.second.fields.clear();
-                entry.second.writeIDsField.reset();
-                entry.second.writeEventField.reset();
-                entry.second.writer.reset();
-            }
-            _rootIDField.reset();
-            _eventWriter.reset();
             if(_file) {
                 _file->cd();
+                if(_format == RootFormat::TTree) {
+                    if(_eventIndex) _eventIndex->Write();
+                    for(const auto & typeName : _fileTypes) {
+                        auto it = _states.find(typeName);
+                        if(it != _states.end() && it->second.tree) {
+                            it->second.tree->Write();
+                        }
+                    }
+                } else {
+                    // Writers must be destroyed before metadata keys are
+                    // written so the RNTuple pages are committed into the
+                    // same TFile. Field pointers borrow the writer model.
+                    release_writers();
+                }
                 root_io::Meta meta;
                 meta.rootType = _rootType;
                 meta.rootID = _rootIDBuf;
                 meta.types = _fileTypes;
                 meta.nEvents = _nEvents;
+                meta.version = _format == RootFormat::TTree
+                        ? root_io::kTTreeFormatVersion
+                        : root_io::kRNTupleFormatVersion;
                 root_io::write_meta(*_file, meta);
             }
         } catch(...) {
-            for(auto & entry : _states) {
-                entry.second.fields.clear();
-                entry.second.writeIDsField.reset();
-                entry.second.writeEventField.reset();
-                entry.second.writer.reset();
-            }
-            _rootIDField.reset();
-            _eventWriter.reset();
+            release_writers();
             root_io::close_file(_file);
             _file = nullptr;
+            _eventIndex = nullptr;
             _writing = false;
             throw;
         }
+        release_writers();
         root_io::close_file(_file);
         _file = nullptr;
+        _eventIndex = nullptr;
         _writing = false;
     }
 
-    /// Opens `path` and binds the per-type RNTuples for sequential event reads.
+    /// Opens `path` and binds the per-type trees or RNTuples for sequential
+    /// event reads. The file version selects the layout.
     void open_input(const std::string & path) {
         close_output();
         close_input();
@@ -285,33 +328,54 @@ public:
             _fileTypes = meta.types;
             _nEvents = meta.nEvents;
             _nextEvent = 0;
-            _eventReader = ROOT::RNTupleReader::Open("arenaedm_events", _path);
-            _rootIDView = _eventReader->GetView<std::uint32_t>("root_id", &_rootIDBuf);
-            for(const auto & typeName : _fileTypes) {
-                require_ops(typeName);
-                TypeState & state = _states[typeName];
-                state.reset_read();
-                state.name = typeName;
-                state.reader = ROOT::RNTupleReader::Open(typeName, _path);
-                // ID and event columns are enough to create objects. Field
-                // columns are bound later from the first live object of a
-                // type that has no default constructor.
-                state.readIDsView = state.reader->GetView<std::vector<std::uint32_t>>(
-                        "arenaedm_ids", &state.readIDsOwned);
-                state.readEventView = state.reader->GetView<std::uint32_t>(
-                        "arenaedm_event", &state.eventNo);
-                state.nextEntry = 0;
+            _format = meta.version == root_io::kTTreeFormatVersion
+                    ? RootFormat::TTree
+                    : RootFormat::RNTuple;
+            if(_format == RootFormat::TTree) {
+                _eventIndex = root_io::require_tree(*_file, "arenaedm_events");
+                _eventIndex->SetBranchAddress("root_id", &_rootIDBuf);
+                for(const auto & typeName : _fileTypes) {
+                    require_ops(typeName);
+                    TypeState & state = _states[typeName];
+                    state.reset_read();
+                    state.name = typeName;
+                    state.tree = root_io::require_tree(*_file, typeName.c_str());
+                    // ID and event branches are enough to create objects.
+                    // Field columns are bound later from the first live
+                    // object of a type that has no default constructor.
+                    state.readIDsPtr = &state.readIDsOwned;
+                    state.tree->SetBranchAddress("arenaedm_ids", &state.readIDsPtr);
+                    state.tree->SetBranchAddress("arenaedm_event", &state.eventNo);
+                    state.nextEntry = 0;
+                }
+            } else {
+                _eventReader = ROOT::RNTupleReader::Open("arenaedm_events", _path);
+                _rootIDView = _eventReader->GetView<std::uint32_t>("root_id", &_rootIDBuf);
+                for(const auto & typeName : _fileTypes) {
+                    require_ops(typeName);
+                    TypeState & state = _states[typeName];
+                    state.reset_read();
+                    state.name = typeName;
+                    state.reader = ROOT::RNTupleReader::Open(typeName, _path);
+                    state.readIDsView = state.reader->GetView<std::vector<std::uint32_t>>(
+                            "arenaedm_ids", &state.readIDsOwned);
+                    state.readEventView = state.reader->GetView<std::uint32_t>(
+                            "arenaedm_event", &state.eventNo);
+                    state.nextEntry = 0;
+                }
             }
             _reading = true;
         } catch(const ROOT::RException & ex) {
             close_readers();
             root_io::close_file(_file);
             _file = nullptr;
+            _eventIndex = nullptr;
             root_detail::raise_root(ex);
         } catch(...) {
             close_readers();
             root_io::close_file(_file);
             _file = nullptr;
+            _eventIndex = nullptr;
             throw;
         }
     }
@@ -337,7 +401,13 @@ public:
         clear_root_maps();
 
         try {
-            (*_rootIDView)(static_cast<ROOT::NTupleSize_t>(_nextEvent));
+            if(_format == RootFormat::TTree) {
+                if(_eventIndex->GetEntry(_nextEvent) <= 0) {
+                    raise("ROOT codec: cannot read event index %d", _nextEvent);
+                }
+            } else {
+                (*_rootIDView)(static_cast<ROOT::NTupleSize_t>(_nextEvent));
+            }
         } catch(const ROOT::RException & ex) {
             root_detail::raise_root(ex);
         }
@@ -350,23 +420,39 @@ public:
         };
         std::vector<Pending> pending;
 
-        // One RNTuple entry per type loads every object of that type for this
-        // event. Objects are created first so later field restore can resolve
-        // refs.
+        // One TTree row or RNTuple entry per type loads every object of that
+        // type for this event. Objects are created first so later field
+        // restore can resolve refs.
         for(const auto & typeName : _fileTypes) {
             const auto & ops = require_ops(typeName);
             TypeState & state = _states[typeName];
-            if(!state.reader) continue;
-            if(state.nextEntry >= static_cast<Long64_t>(state.reader->GetNEntries())) continue;
             try {
-                (*state.readEventView)(static_cast<ROOT::NTupleSize_t>(state.nextEntry));
-                (*state.readIDsView)(static_cast<ROOT::NTupleSize_t>(state.nextEntry));
+                if(_format == RootFormat::TTree) {
+                    if(!state.tree) continue;
+                    if(state.nextEntry >= state.tree->GetEntries()) continue;
+                    if(state.tree->GetEntry(state.nextEntry) <= 0) {
+                        raise("ROOT codec: cannot read %s entry %lld",
+                              typeName.c_str(),
+                              static_cast<long long>(state.nextEntry));
+                    }
+                } else {
+                    if(!state.reader) continue;
+                    if(state.nextEntry >= static_cast<Long64_t>(state.reader->GetNEntries())) continue;
+                    (*state.readEventView)(static_cast<ROOT::NTupleSize_t>(state.nextEntry));
+                    (*state.readIDsView)(static_cast<ROOT::NTupleSize_t>(state.nextEntry));
+                }
             } catch(const ROOT::RException & ex) {
                 root_detail::raise_root(ex);
             }
             if(static_cast<int>(state.eventNo) != _nextEvent) continue;
-            for(std::size_t i = 0; i < state.readIDsOwned.size(); ++i) {
-                const ObjectID id = state.readIDsOwned[i];
+            if(_format == RootFormat::TTree && !state.readIDsPtr) {
+                raise("ROOT codec: missing id column for %s", typeName.c_str());
+            }
+            const auto & ids = _format == RootFormat::TTree
+                    ? *state.readIDsPtr
+                    : state.readIDsOwned;
+            for(std::size_t i = 0; i < ids.size(); ++i) {
+                const ObjectID id = ids[i];
                 ops.create(*this, lmem, id);
                 pending.push_back(Pending{
                         typeName, id, _readObjects[typeName][id], i});
@@ -381,8 +467,15 @@ public:
                 // Bind field columns from the first restored object, then
                 // load those columns for the entry already selected above.
                 ops.bind_read(*this, state, item.ptr);
+                if(_format == RootFormat::TTree) {
+                    if(state.tree->GetEntry(state.nextEntry - 1) <= 0) {
+                        raise("ROOT codec: cannot reload %s entry %lld",
+                              item.type.c_str(),
+                              static_cast<long long>(state.nextEntry - 1));
+                    }
+                }
             }
-            if(!state.fieldsLoaded) {
+            if(_format == RootFormat::RNTuple && !state.fieldsLoaded) {
                 try {
                     for(auto & field : state.fields) {
                         field.second->load_read(
@@ -411,6 +504,7 @@ public:
             close_readers();
             root_io::close_file(_file);
             _file = nullptr;
+            _eventIndex = nullptr;
             _reading = false;
         }
     }
@@ -428,15 +522,17 @@ public:
     }
 
 private:
-    /// Per-type RNTuple, ID column, and field columns.
+    /// Per-type TTree or RNTuple, ID column, and field columns.
     struct TypeState {
         std::string name;
+        TTree * tree = nullptr;
         std::unique_ptr<ROOT::RNTupleWriter> writer;
         std::unique_ptr<ROOT::RNTupleReader> reader;
         std::vector<std::uint32_t> writeIDs;
         std::shared_ptr<std::vector<std::uint32_t>> writeIDsField;
         std::shared_ptr<std::uint32_t> writeEventField;
         std::vector<std::uint32_t> readIDsOwned;
+        std::vector<std::uint32_t> * readIDsPtr = nullptr;
         std::optional<ROOT::RNTupleView<std::vector<std::uint32_t>>> readIDsView;
         std::optional<ROOT::RNTupleView<std::uint32_t>> readEventView;
         std::uint32_t eventNo = 0;
@@ -454,8 +550,10 @@ private:
             writeEventField.reset();
             writer.reset();
             reader.reset();
+            tree = nullptr;
             writeIDs.clear();
             readIDsOwned.clear();
+            readIDsPtr = nullptr;
             eventNo = 0;
             nextEntry = 0;
             fieldsLoaded = false;
@@ -498,6 +596,7 @@ private:
     std::vector<void (*)(void *)> _rootDeleters;
     std::vector<void *> _rootMaps;
     TFile * _file = nullptr;
+    TTree * _eventIndex = nullptr;
     std::unique_ptr<ROOT::RNTupleWriter> _eventWriter;
     std::unique_ptr<ROOT::RNTupleReader> _eventReader;
     std::shared_ptr<std::uint32_t> _rootIDField;
@@ -507,6 +606,7 @@ private:
     int _nextEvent = 0;
     bool _writing = false;
     bool _reading = false;
+    RootFormat _format = RootFormat::RNTuple;
     std::string _path;
     std::string _rootType;
     std::vector<std::string> _fileTypes;
@@ -519,15 +619,31 @@ private:
         return it->second;
     }
 
+    void release_writers() {
+        for(auto & entry : _states) {
+            entry.second.fields.clear();
+            entry.second.writeIDsField.reset();
+            entry.second.writeEventField.reset();
+            entry.second.writer.reset();
+            entry.second.tree = nullptr;
+        }
+        _rootIDField.reset();
+        _eventWriter.reset();
+        _eventIndex = nullptr;
+    }
+
     void close_readers() {
         for(auto & entry : _states) {
             entry.second.fields.clear();
             entry.second.readIDsView.reset();
             entry.second.readEventView.reset();
             entry.second.reader.reset();
+            entry.second.tree = nullptr;
+            entry.second.readIDsPtr = nullptr;
         }
         _rootIDView.reset();
         _eventReader.reset();
+        _eventIndex = nullptr;
     }
 
     template<typename T>
@@ -553,6 +669,16 @@ private:
             _writeOrder.push_back(typeName);
         }
         return id;
+    }
+
+    /// Creates the per-type TTree on first use and keeps it for later events.
+    void ensure_write_tree(TypeState & state) {
+        if(state.tree) return;
+        // One row per event. arenaedm_ids restores identity; field branches
+        // are columns with one value per object of this type.
+        state.tree = new TTree(state.name.c_str(), state.name.c_str());
+        state.tree->Branch("arenaedm_ids", &state.writeIDs);
+        state.tree->Branch("arenaedm_event", &state.eventNo);
     }
 
     /// Creates the per-type RNTuple on first use and keeps it for later events.
@@ -706,14 +832,19 @@ private:
                                        bool reading) {
         auto it = state.fields.find(name);
         if(it == state.fields.end()) {
-            if(!reading && state.writer) {
+            if(!reading && _format == RootFormat::RNTuple && state.writer) {
                 raise("ROOT codec: field %s appeared after the RNTuple schema was frozen",
                       name);
             }
             auto field = make_field<detail::bare<T>>(name);
             root_detail::FieldIO & ref = *field;
             state.fields.emplace(name, std::move(field));
-            if(reading) ref.bind_read(*state.reader);
+            if(reading) {
+                if(_format == RootFormat::TTree) ref.bind_read_tree(*state.tree);
+                else ref.bind_read(*state.reader);
+            } else if(_format == RootFormat::TTree) {
+                ref.bind_write_tree(*state.tree);
+            }
             return ref;
         }
         return *it->second;
@@ -751,8 +882,14 @@ struct ArithField : FieldIO {
     std::vector<T> writeValues;
     std::shared_ptr<std::vector<T>> writeField;
     std::vector<T> readValues;
+    std::vector<T> * readPtr = nullptr;
     std::optional<ROOT::RNTupleView<std::vector<T>>> readView;
     explicit ArithField(const char * name_) : name(name_) {}
+    void bind_write_tree(TTree & tree) override { tree.Branch(name.c_str(), &writeValues); }
+    void bind_read_tree(TTree & tree) override {
+        readPtr = &readValues;
+        tree.SetBranchAddress(name.c_str(), &readPtr);
+    }
     void attach_write(ROOT::RNTupleModel & model) override {
         writeField = model.MakeField<std::vector<T>>(name);
     }
@@ -769,10 +906,11 @@ struct ArithField : FieldIO {
     }
     void append_default() override { writeValues.push_back(T{}); }
     void restore_at(std::size_t index, void * attr, RootCodec &) override {
-        if(index >= readValues.size()) {
+        const auto & values = readPtr ? *readPtr : readValues;
+        if(index >= values.size()) {
             raise("ROOT codec: missing arithmetic column value %s", name.c_str());
         }
-        *static_cast<T *>(attr) = readValues[index];
+        *static_cast<T *>(attr) = values[index];
     }
 };
 
@@ -786,8 +924,14 @@ struct BytesField : FieldIO {
     std::vector<unsigned char> writeBytes;
     std::shared_ptr<std::vector<unsigned char>> writeField;
     std::vector<unsigned char> readBytes;
+    std::vector<unsigned char> * readPtr = nullptr;
     std::optional<ROOT::RNTupleView<std::vector<unsigned char>>> readView;
     explicit BytesField(const char * name_) : name(name_) {}
+    void bind_write_tree(TTree & tree) override { tree.Branch(name.c_str(), &writeBytes); }
+    void bind_read_tree(TTree & tree) override {
+        readPtr = &readBytes;
+        tree.SetBranchAddress(name.c_str(), &readPtr);
+    }
     void attach_write(ROOT::RNTupleModel & model) override {
         writeField = model.MakeField<std::vector<unsigned char>>(name);
     }
@@ -807,10 +951,11 @@ struct BytesField : FieldIO {
         writeBytes.insert(writeBytes.end(), sizeof(T), 0);
     }
     void restore_at(std::size_t index, void * attr, RootCodec &) override {
-        if((index + 1) * sizeof(T) > readBytes.size()) {
+        const auto & bytes = readPtr ? *readPtr : readBytes;
+        if((index + 1) * sizeof(T) > bytes.size()) {
             raise("ROOT codec: missing byte column value %s", name.c_str());
         }
-        std::memcpy(attr, readBytes.data() + index * sizeof(T), sizeof(T));
+        std::memcpy(attr, bytes.data() + index * sizeof(T), sizeof(T));
     }
 };
 
@@ -821,8 +966,14 @@ struct ArrayField : FieldIO {
     std::vector<T> writeValues;
     std::shared_ptr<std::vector<T>> writeField;
     std::vector<T> readValues;
+    std::vector<T> * readPtr = nullptr;
     std::optional<ROOT::RNTupleView<std::vector<T>>> readView;
     explicit ArrayField(const char * name_) : name(name_) {}
+    void bind_write_tree(TTree & tree) override { tree.Branch(name.c_str(), &writeValues); }
+    void bind_read_tree(TTree & tree) override {
+        readPtr = &readValues;
+        tree.SetBranchAddress(name.c_str(), &readPtr);
+    }
     void attach_write(ROOT::RNTupleModel & model) override {
         writeField = model.MakeField<std::vector<T>>(name);
     }
@@ -842,10 +993,11 @@ struct ArrayField : FieldIO {
         writeValues.insert(writeValues.end(), N, T{});
     }
     void restore_at(std::size_t index, void * attr, RootCodec &) override {
-        if((index + 1) * N > readValues.size()) {
+        const auto & values = readPtr ? *readPtr : readValues;
+        if((index + 1) * N > values.size()) {
             raise("ROOT codec: missing array column value %s", name.c_str());
         }
-        std::memcpy(attr, readValues.data() + index * N, N * sizeof(T));
+        std::memcpy(attr, values.data() + index * N, N * sizeof(T));
     }
 };
 
@@ -856,8 +1008,14 @@ struct RefField : FieldIO {
     std::vector<std::uint32_t> writeIDs;
     std::shared_ptr<std::vector<std::uint32_t>> writeField;
     std::vector<std::uint32_t> readIDs;
+    std::vector<std::uint32_t> * readPtr = nullptr;
     std::optional<ROOT::RNTupleView<std::vector<std::uint32_t>>> readView;
     explicit RefField(const char * name_) : name(name_) {}
+    void bind_write_tree(TTree & tree) override { tree.Branch(name.c_str(), &writeIDs); }
+    void bind_read_tree(TTree & tree) override {
+        readPtr = &readIDs;
+        tree.SetBranchAddress(name.c_str(), &readPtr);
+    }
     void attach_write(ROOT::RNTupleModel & model) override {
         writeField = model.MakeField<std::vector<std::uint32_t>>(name);
     }
@@ -874,10 +1032,11 @@ struct RefField : FieldIO {
     }
     void append_default() override { writeIDs.push_back(0); }
     void restore_at(std::size_t index, void * attr, RootCodec & codec) override {
-        if(index >= readIDs.size()) {
+        const auto & ids = readPtr ? *readPtr : readIDs;
+        if(index >= ids.size()) {
             raise("ROOT codec: missing ref column value %s", name.c_str());
         }
-        *static_cast<mem::Ref<T> *>(attr) = codec.lookup_ref<T>(readIDs[index]);
+        *static_cast<mem::Ref<T> *>(attr) = codec.lookup_ref<T>(ids[index]);
     }
 };
 
@@ -894,12 +1053,24 @@ struct VectorField : FieldIO {
     std::shared_ptr<std::vector<Value>> writeValuesField;
     std::vector<std::uint32_t> readSizes;
     std::vector<Value> readValues;
+    std::vector<std::uint32_t> * readSizesPtr = nullptr;
+    std::vector<Value> * readValuesPtr = nullptr;
     std::optional<ROOT::RNTupleView<std::vector<std::uint32_t>>> readSizesView;
     std::optional<ROOT::RNTupleView<std::vector<Value>>> readValuesView;
     explicit VectorField(const char * name)
         : sizesName(std::string(name) + "__n")
         , valuesName(name)
         {}
+    void bind_write_tree(TTree & tree) override {
+        tree.Branch(sizesName.c_str(), &writeSizes);
+        tree.Branch(valuesName.c_str(), &writeValues);
+    }
+    void bind_read_tree(TTree & tree) override {
+        readSizesPtr = &readSizes;
+        readValuesPtr = &readValues;
+        tree.SetBranchAddress(sizesName.c_str(), &readSizesPtr);
+        tree.SetBranchAddress(valuesName.c_str(), &readValuesPtr);
+    }
     void attach_write(ROOT::RNTupleModel & model) override {
         writeSizesField = model.MakeField<std::vector<std::uint32_t>>(sizesName);
         writeValuesField = model.MakeField<std::vector<Value>>(valuesName);
@@ -929,20 +1100,23 @@ struct VectorField : FieldIO {
     void restore_at(std::size_t index, void * attr, RootCodec &) override {
         auto & dest = *static_cast<Vec *>(attr);
         dest.clear();
-        if(index >= readSizes.size()) {
+        const auto & sizes = readSizesPtr ? *readSizesPtr : readSizes;
+        const auto & values = readValuesPtr ? *readValuesPtr : readValues;
+        if(index >= sizes.size()) {
             raise("ROOT codec: missing vector column size %s", valuesName.c_str());
         }
         const std::size_t begin = offset(index);
-        const std::size_t n = readSizes[index];
-        if(begin + n > readValues.size()) {
+        const std::size_t n = sizes[index];
+        if(begin + n > values.size()) {
             raise("ROOT codec: missing vector column values %s", valuesName.c_str());
         }
         dest.reserve(n);
-        for(std::size_t i = 0; i < n; ++i) dest.push_back(readValues[begin + i]);
+        for(std::size_t i = 0; i < n; ++i) dest.push_back(values[begin + i]);
     }
     std::size_t offset(std::size_t index) const {
+        const auto & sizes = readSizesPtr ? *readSizesPtr : readSizes;
         std::size_t begin = 0;
-        for(std::size_t i = 0; i < index; ++i) begin += readSizes[i];
+        for(std::size_t i = 0; i < index; ++i) begin += sizes[i];
         return begin;
     }
 };
@@ -983,6 +1157,13 @@ struct MapField : FieldIO {
     std::vector<Mapped> readMapped;
     std::vector<unsigned char> readPackedMapped;
 
+    std::vector<std::uint32_t> * readSizesPtr = nullptr;
+    std::vector<Key> * readKeysPtr = nullptr;
+    std::vector<unsigned char> * readPackedKeysPtr = nullptr;
+    std::vector<std::uint32_t> * readIDsPtr = nullptr;
+    std::vector<Mapped> * readMappedPtr = nullptr;
+    std::vector<unsigned char> * readPackedMappedPtr = nullptr;
+
     std::optional<ROOT::RNTupleView<std::vector<std::uint32_t>>> readSizesView;
     std::optional<ROOT::RNTupleView<std::vector<Key>>> readKeysView;
     std::optional<ROOT::RNTupleView<std::vector<unsigned char>>> readPackedKeysView;
@@ -995,6 +1176,37 @@ struct MapField : FieldIO {
         , keysName(std::string(name) + "__keys")
         , valuesName(std::string(name) + (mappedRef ? "__ids" : "__values"))
         {}
+
+    void bind_write_tree(TTree & tree) override {
+        tree.Branch(sizesName.c_str(), &writeSizes);
+        if constexpr(keyArith) tree.Branch(keysName.c_str(), &writeKeys);
+        else tree.Branch(keysName.c_str(), &writePackedKeys);
+        if constexpr(mappedRef) tree.Branch(valuesName.c_str(), &writeIDs);
+        else if constexpr(mappedArith) tree.Branch(valuesName.c_str(), &writeMapped);
+        else tree.Branch(valuesName.c_str(), &writePackedMapped);
+    }
+
+    void bind_read_tree(TTree & tree) override {
+        readSizesPtr = &readSizes;
+        tree.SetBranchAddress(sizesName.c_str(), &readSizesPtr);
+        if constexpr(keyArith) {
+            readKeysPtr = &readKeys;
+            tree.SetBranchAddress(keysName.c_str(), &readKeysPtr);
+        } else {
+            readPackedKeysPtr = &readPackedKeys;
+            tree.SetBranchAddress(keysName.c_str(), &readPackedKeysPtr);
+        }
+        if constexpr(mappedRef) {
+            readIDsPtr = &readIDs;
+            tree.SetBranchAddress(valuesName.c_str(), &readIDsPtr);
+        } else if constexpr(mappedArith) {
+            readMappedPtr = &readMapped;
+            tree.SetBranchAddress(valuesName.c_str(), &readMappedPtr);
+        } else {
+            readPackedMappedPtr = &readPackedMapped;
+            tree.SetBranchAddress(valuesName.c_str(), &readPackedMappedPtr);
+        }
+    }
 
     void attach_write(ROOT::RNTupleModel & model) override {
         writeSizesField = model.MakeField<std::vector<std::uint32_t>>(sizesName);
@@ -1068,49 +1280,56 @@ struct MapField : FieldIO {
     void restore_at(std::size_t index, void * attr, RootCodec & codec) override {
         auto & dest = *static_cast<Map *>(attr);
         dest.clear();
-        if(index >= readSizes.size()) {
+        const auto & sizes = readSizesPtr ? *readSizesPtr : readSizes;
+        if(index >= sizes.size()) {
             raise("ROOT codec: missing map column size %s", sizesName.c_str());
         }
         const std::size_t begin = offset(index);
-        const std::size_t n = readSizes[index];
+        const std::size_t n = sizes[index];
         for(std::size_t i = 0; i < n; ++i) {
             Key key{};
             if constexpr(keyArith) {
-                if(begin + i >= readKeys.size()) {
+                const auto & keys = readKeysPtr ? *readKeysPtr : readKeys;
+                if(begin + i >= keys.size()) {
                     raise("ROOT codec: missing map key column %s", keysName.c_str());
                 }
-                key = readKeys[begin + i];
+                key = keys[begin + i];
             } else {
-                if((begin + i + 1) * sizeof(Key) > readPackedKeys.size()) {
+                const auto & packed = readPackedKeysPtr ? *readPackedKeysPtr : readPackedKeys;
+                if((begin + i + 1) * sizeof(Key) > packed.size()) {
                     raise("ROOT codec: missing packed map key column %s", keysName.c_str());
                 }
-                std::memcpy(&key, readPackedKeys.data() + (begin + i) * sizeof(Key), sizeof(Key));
+                std::memcpy(&key, packed.data() + (begin + i) * sizeof(Key), sizeof(Key));
             }
             Mapped mapped{};
             if constexpr(mappedRef) {
                 using Target = typename Mapped::element_type;
-                if(begin + i >= readIDs.size()) {
+                const auto & ids = readIDsPtr ? *readIDsPtr : readIDs;
+                if(begin + i >= ids.size()) {
                     raise("ROOT codec: missing map id column %s", valuesName.c_str());
                 }
-                mapped = codec.lookup_ref<Target>(readIDs[begin + i]);
+                mapped = codec.lookup_ref<Target>(ids[begin + i]);
             } else if constexpr(mappedArith) {
-                if(begin + i >= readMapped.size()) {
+                const auto & mappedValues = readMappedPtr ? *readMappedPtr : readMapped;
+                if(begin + i >= mappedValues.size()) {
                     raise("ROOT codec: missing map value column %s", valuesName.c_str());
                 }
-                mapped = readMapped[begin + i];
+                mapped = mappedValues[begin + i];
             } else {
-                if((begin + i + 1) * sizeof(Mapped) > readPackedMapped.size()) {
+                const auto & packed = readPackedMappedPtr ? *readPackedMappedPtr : readPackedMapped;
+                if((begin + i + 1) * sizeof(Mapped) > packed.size()) {
                     raise("ROOT codec: missing packed map value column %s", valuesName.c_str());
                 }
-                std::memcpy(&mapped, readPackedMapped.data() + (begin + i) * sizeof(Mapped), sizeof(Mapped));
+                std::memcpy(&mapped, packed.data() + (begin + i) * sizeof(Mapped), sizeof(Mapped));
             }
             dest.emplace(std::move(key), std::move(mapped));
         }
     }
 
     std::size_t offset(std::size_t index) const {
+        const auto & sizes = readSizesPtr ? *readSizesPtr : readSizes;
         std::size_t begin = 0;
-        for(std::size_t i = 0; i < index; ++i) begin += readSizes[i];
+        for(std::size_t i = 0; i < index; ++i) begin += sizes[i];
         return begin;
     }
 };
@@ -1125,6 +1344,7 @@ struct UnionField : FieldIO {
     std::vector<std::uint32_t> writeIndex;
     std::shared_ptr<std::vector<std::uint32_t>> writeIndexField;
     std::vector<std::uint32_t> readIndex;
+    std::vector<std::uint32_t> * readIndexPtr = nullptr;
     std::optional<ROOT::RNTupleView<std::vector<std::uint32_t>>> readIndexView;
     std::vector<std::unique_ptr<FieldIO>> payloads;
 
@@ -1135,6 +1355,15 @@ struct UnionField : FieldIO {
         make_payloads(std::make_index_sequence<std::variant_size<Variant>::value>{});
     }
 
+    void bind_write_tree(TTree & tree) override {
+        tree.Branch(indexName.c_str(), &writeIndex);
+        for(auto & payload : payloads) payload->bind_write_tree(tree);
+    }
+    void bind_read_tree(TTree & tree) override {
+        readIndexPtr = &readIndex;
+        tree.SetBranchAddress(indexName.c_str(), &readIndexPtr);
+        for(auto & payload : payloads) payload->bind_read_tree(tree);
+    }
     void attach_write(ROOT::RNTupleModel & model) override {
         writeIndexField = model.MakeField<std::vector<std::uint32_t>>(indexName);
         for(auto & payload : payloads) payload->attach_write(model);
@@ -1166,10 +1395,11 @@ struct UnionField : FieldIO {
     }
     void restore_at(std::size_t index, void * attr, RootCodec & codec) override {
         auto & dest = *static_cast<Variant *>(attr);
-        if(index >= readIndex.size()) {
+        const auto & indexes = readIndexPtr ? *readIndexPtr : readIndex;
+        if(index >= indexes.size()) {
             raise("ROOT codec: missing union index column %s", indexName.c_str());
         }
-        const auto alt = readIndex[index];
+        const auto alt = indexes[index];
         if(alt == 0) {
             dest = std::monostate{};
             return;

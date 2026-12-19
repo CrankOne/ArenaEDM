@@ -6,18 +6,25 @@
 #include <vector>
 
 class TFile;
+class TTree;
 
 namespace arenaedm {
 namespace edm {
 namespace root_io {
 
-/// File-level metadata stored beside the per-type collection ntuples.
+/// Columnar TTree files use version 3. RNTuple files use version 4.
+constexpr int kTTreeFormatVersion = 3;
+constexpr int kRNTupleFormatVersion = 4;
+
+/// File-level metadata stored beside the per-type collections.
 struct Meta {
     std::string rootType;
     ObjectID rootID = kNullID;
     std::vector<std::string> types;
     /// Number of events stored in the file. One-shot write() stores 1.
     int nEvents = 1;
+    /// On-disk format version. Readers accept both supported ROOT layouts.
+    int version = kRNTupleFormatVersion;
 };
 
 /// Opens `path` for writing and replaces any existing file.
@@ -31,6 +38,9 @@ void write_meta(TFile & file, const Meta & meta);
 
 /// Reads and checks the metadata written by write_meta().
 Meta read_meta(TFile & file);
+
+/// Returns the named TTree or raises if it is absent.
+TTree * require_tree(TFile & file, const char * name);
 
 /// Closes and deletes a file opened by open_create() or open_read().
 void close_file(TFile * file);

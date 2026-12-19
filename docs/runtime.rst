@@ -70,10 +70,13 @@ ROOT I/O is optional at CMake configure time. Enable it with
 library stays C++17. The ROOT codec target compiles as C++20 because this
 ROOT distribution requires it.
 
-``RootCodec`` writes one ``RNTuple`` per compound type. Each entry is one
-event. ``arenaedm_ids`` lists the object IDs of that type, and every field is
-a column with one value per object. References are IDs, so shared hits and
-self-references keep identity. ``write()`` and ``read()`` store or restore
-one event. ``open_output()`` / ``write_event()`` and ``open_input()`` /
-``read_event()`` keep a file open for a sequence of events. Include
-``arenaedm/io/root_codec.hh`` and link ``ArenaEDM::arenaedm_root``.
+``RootCodec`` writes one collection per compound type. Each TTree row or
+RNTuple entry is one event. ``arenaedm_ids`` lists the object IDs of that
+type, and every field is a column with one value per object. References are
+IDs, so shared hits and self-references keep identity. ``set_format()``
+chooses ``RootFormat::TTree`` or ``RootFormat::RNTuple`` for writing.
+Readers select the layout from the file version. ``write()`` and ``read()``
+store or restore one event. ``open_output()`` / ``write_event()`` and
+``open_input()`` / ``read_event()`` keep a file open for a sequence of
+events. Include ``arenaedm/io/root_codec.hh`` and link
+``ArenaEDM::arenaedm_root``.
