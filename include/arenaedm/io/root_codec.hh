@@ -47,6 +47,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -855,12 +856,16 @@ private:
         const auto key = std::type_index(typeid(T));
         auto it = _roots.find(key);
         if(it == _roots.end()) {
-            auto * map = new ReadRefMap<T>(
+            // The map object itself lives in the codec scratch. Nodes already
+            // allocate from the same block. The object is reconstructed after
+            // each scratch rewind.
+            void * storage = _scratch.template acquire<ReadRefMap<T>>(1);
+            auto * map = new (storage) ReadRefMap<T>(
                     _scratch.of<std::pair<const ObjectID, mem::Ref<T>>>());
             _roots[key] = map;
             _rootMaps.push_back(map);
             _rootDeleters.push_back([](void * ptr) {
-                delete static_cast<ReadRefMap<T> *>(ptr);
+                static_cast<ReadRefMap<T> *>(ptr)->~ReadRefMap<T>();
             });
             return *map;
         }
