@@ -14,6 +14,10 @@
 /// TTree or RNTuple for writing. Readers pick the layout from the file
 /// version.
 ///
+/// Per-event identity tables and the restore list allocate from a MemoryBlock
+/// owned by the codec. ROOT column buffers stay on the heap because TTree
+/// and RNTuple keep those vector addresses across events.
+///
 /// This header is compiled only when ARENAEDM_WITH_ROOT is on. The codec
 /// target uses C++20 because the local ROOT distribution requires it. The
 /// core ArenaEDM library stays C++17 and does not include this header.
@@ -109,6 +113,11 @@ public:
             // The restore loop keeps this pointer. Identity lookups still use
             // the typed Ref table when a later field resolves an ID.
             return obj.get();
+        };
+        ops.reserve_read = [](RootCodec & self, std::size_t n) {
+            // Reserve before the first insert. MemoryBlock does not reclaim
+            // abandoned hash buckets until the codec scratch is reset.
+            self.typed_read_refs<T>().reserve(n);
         };
         ops.write_row = [](RootCodec & self, const void * ptr, TypeState & state) {
             self.write_row(*static_cast<const T *>(ptr), state);
@@ -213,8 +222,7 @@ public:
         if(!_writing || !_file) {
             raise("ROOT codec: output file is not open");
         }
-        _writeIDs.clear();
-        _writeObjects.clear();
+        reset_scratch();
         collect_one(root);
 
         if(_rootType.empty()) {
@@ -235,7 +243,7 @@ public:
                 state.clear_columns();
                 const auto & ops = require_ops(typeName);
                 for(const void * ptr : objects->second) {
-                    state.writeIDs.push_back(_writeIDs[typeName][ptr]);
+                    state.writeIDs.push_back(write_ids(typeName.c_str())[ptr]);
                     ops.write_row(*this, ptr, state);
                 }
                 state.eventNo = static_cast<std::uint32_t>(_nEvents);
@@ -399,7 +407,7 @@ public:
         }
         if(_nextEvent >= _nEvents) return {};
 
-        clear_root_maps();
+        reset_scratch();
 
         try {
             if(_format == RootFormat::TTree) {
@@ -449,6 +457,7 @@ public:
             const auto & ids = _format == RootFormat::TTree
                     ? *state.readIDsPtr
                     : state.readIDsOwned;
+            ops.reserve_read(*this, ids.size());
             _pending.reserve(_pending.size() + ids.size());
             for(std::size_t i = 0; i < ids.size(); ++i) {
                 const ObjectID id = ids[i];
@@ -507,7 +516,11 @@ public:
         }
     }
 
-    RootCodec() = default;
+    /// Owns a scratch MemoryBlock for per-event identity tables.
+    ///
+    /// `scratchBytes` must cover one event's identity maps and restore list.
+    /// The default is 1 MiB. ROOT column buffers do not use this block.
+    explicit RootCodec(std::size_t scratchBytes = 1 << 20);
     RootCodec(const RootCodec &) = delete;
     RootCodec & operator=(const RootCodec &) = delete;
     ~RootCodec() {
@@ -518,6 +531,8 @@ public:
         close_input();
         clear_root_maps();
     }
+
+    std::size_t scratch_capacity() const { return _scratch.capacity(); }
 
 private:
     /// Per-type TTree or RNTuple, ID column, and field columns.
@@ -579,6 +594,7 @@ private:
         std::string name;
         void (*collect)(RootCodec &, const void *);
         void * (*create)(RootCodec &, LocalMemory &, ObjectID);
+        void (*reserve_read)(RootCodec &, std::size_t);
         void (*write_row)(RootCodec &, const void *, TypeState &);
         void (*bind_read)(RootCodec &, TypeState &, void *);
         void (*read_row)(RootCodec &, void *, std::size_t, TypeState &, LocalMemory &);
@@ -593,12 +609,27 @@ private:
         std::size_t index;
     };
 
+    template<typename T>
+    using ScratchAlloc = mem::Allocator<T, mem::MemoryBlock>;
+
+    template<typename T>
+    using ReadRefMap = std::unordered_map<
+            ObjectID, mem::Ref<T>, std::hash<ObjectID>, std::equal_to<ObjectID>,
+            ScratchAlloc<std::pair<const ObjectID, mem::Ref<T>>>>;
+
+    using WriteIDMap = std::unordered_map<
+            const void *, ObjectID, std::hash<const void *>, std::equal_to<const void *>,
+            ScratchAlloc<std::pair<const void * const, ObjectID>>>;
+    using WritePtrVec = std::vector<const void *, ScratchAlloc<const void *>>;
+    using PendingVec = std::vector<Pending, ScratchAlloc<Pending>>;
+
     std::unordered_map<std::string, TypeOps> _ops;
     std::unordered_map<std::string, TypeState> _states;
-    std::unordered_map<std::string, std::unordered_map<const void *, ObjectID>> _writeIDs;
-    std::unordered_map<std::string, std::vector<const void *>> _writeObjects;
+    mem::MemoryBlock _scratch;
+    std::unordered_map<std::string, WriteIDMap> _writeIDs;
+    std::unordered_map<std::string, WritePtrVec> _writeObjects;
     std::vector<std::string> _writeOrder;
-    std::vector<Pending> _pending;
+    PendingVec _pending;
     std::unordered_map<std::type_index, void *> _roots;
     std::vector<void (*)(void *)> _rootDeleters;
     std::vector<void *> _rootMaps;
@@ -653,11 +684,37 @@ private:
         _eventIndex = nullptr;
     }
 
+    WriteIDMap & write_ids(const char * typeName) {
+        auto it = _writeIDs.find(typeName);
+        if(it == _writeIDs.end()) {
+            it = _writeIDs.emplace(
+                    typeName, WriteIDMap(_scratch.of<std::pair<const void * const, ObjectID>>())
+                    ).first;
+            // A first reserve avoids most rehashes while the graph is walked.
+            it->second.reserve(256);
+        }
+        return it->second;
+    }
+
+    WritePtrVec & write_objects(const char * typeName) {
+        auto it = _writeObjects.find(typeName);
+        if(it == _writeObjects.end()) {
+            it = _writeObjects.emplace(
+                    typeName, WritePtrVec(_scratch.of<const void *>())
+                    ).first;
+            it->second.reserve(256);
+        }
+        return it->second;
+    }
+
     template<typename T>
     ObjectID id_of(const T & obj) const {
-        const auto & ids = _writeIDs.at(Traits<T>::typeName);
-        auto it = ids.find(&obj);
-        if(it == ids.end()) {
+        auto ids = _writeIDs.find(Traits<T>::typeName);
+        if(ids == _writeIDs.end()) {
+            raise("ROOT codec: object has no identity");
+        }
+        auto it = ids->second.find(&obj);
+        if(it == ids->second.end()) {
             raise("ROOT codec: object has no identity");
         }
         return it->second;
@@ -666,12 +723,13 @@ private:
     template<typename T>
     ObjectID assign_id(const T & obj) {
         const char * typeName = Traits<T>::typeName;
-        auto & ids = _writeIDs[typeName];
+        auto & ids = write_ids(typeName);
         auto it = ids.find(&obj);
         if(it != ids.end()) return it->second;
-        const ObjectID id = static_cast<ObjectID>(_writeObjects[typeName].size() + 1);
+        auto & objects = write_objects(typeName);
+        const ObjectID id = static_cast<ObjectID>(objects.size() + 1);
         ids.emplace(&obj, id);
-        _writeObjects[typeName].push_back(&obj);
+        objects.push_back(&obj);
         if(std::find(_writeOrder.begin(), _writeOrder.end(), typeName) == _writeOrder.end()) {
             _writeOrder.push_back(typeName);
         }
@@ -707,7 +765,7 @@ private:
             bind<T>();
         }
         const char * typeName = Traits<T>::typeName;
-        if(_writeIDs[typeName].count(&obj)) return;
+        if(write_ids(typeName).count(&obj)) return;
         assign_id(obj);
         CollectVisitor visitor{*this};
         Traits<T>::for_each_attr(visitor, const_cast<T &>(obj));
@@ -761,7 +819,7 @@ private:
         if(holder == _roots.end()) {
             raise("ROOT codec: root holder missing");
         }
-        auto * typed = static_cast<std::unordered_map<ObjectID, mem::Ref<Root>> *>(holder->second);
+        auto * typed = static_cast<ReadRefMap<Root> *>(holder->second);
         auto it = typed->find(id);
         if(it == typed->end()) {
             raise("ROOT codec: missing root identity %u", id);
@@ -778,20 +836,35 @@ private:
         _roots.clear();
     }
 
+    /// Drops per-event scratch containers, then rewinds the codec block.
+    ///
+    /// ROOT column buffers are left alone. They keep heap storage and stay
+    /// bound to the open trees or RNTuples.
+    void reset_scratch() {
+        clear_root_maps();
+        _writeIDs.clear();
+        _writeObjects.clear();
+        // The pending vector still owns storage in the scratch block, so it
+        // must be replaced before the block cursor is rewound.
+        _pending = PendingVec(_scratch.of<Pending>());
+        _scratch.reset();
+    }
+
     template<typename T>
-    std::unordered_map<ObjectID, mem::Ref<T>> & typed_read_refs() {
+    ReadRefMap<T> & typed_read_refs() {
         const auto key = std::type_index(typeid(T));
         auto it = _roots.find(key);
         if(it == _roots.end()) {
-            auto * map = new std::unordered_map<ObjectID, mem::Ref<T>>();
+            auto * map = new ReadRefMap<T>(
+                    _scratch.of<std::pair<const ObjectID, mem::Ref<T>>>());
             _roots[key] = map;
             _rootMaps.push_back(map);
             _rootDeleters.push_back([](void * ptr) {
-                delete static_cast<std::unordered_map<ObjectID, mem::Ref<T>> *>(ptr);
+                delete static_cast<ReadRefMap<T> *>(ptr);
             });
             return *map;
         }
-        return *static_cast<std::unordered_map<ObjectID, mem::Ref<T>> *>(it->second);
+        return *static_cast<ReadRefMap<T> *>(it->second);
     }
 
     struct CollectVisitor {
@@ -1487,6 +1560,11 @@ std::unique_ptr<root_detail::FieldIO> RootCodec::make_field(const char * name) {
         raise("ROOT codec: unsupported field %s", name);
     }
 }
+
+inline RootCodec::RootCodec(std::size_t scratchBytes)
+    : _scratch(scratchBytes)
+    , _pending(_scratch.of<Pending>())
+    {}
 
 }  // namespace edm
 }  // namespace arenaedm

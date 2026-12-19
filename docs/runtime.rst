@@ -75,8 +75,10 @@ RNTuple entry is one event. ``arenaedm_ids`` lists the object IDs of that
 type, and every field is a column with one value per object. The reader
 creates every object of a type, keeps the pointer, then restores fields.
 References are IDs, so shared hits and self-references keep identity.
-``set_format()`` chooses ``RootFormat::TTree`` or ``RootFormat::RNTuple``
-for writing.
+Per-event identity tables and the restore list allocate from a
+``MemoryBlock`` owned by the codec. The default scratch size is 1 MiB.
+ROOT column buffers stay on the heap. ``set_format()`` chooses
+``RootFormat::TTree`` or ``RootFormat::RNTuple`` for writing.
 Readers select the layout from the file version. ``write()`` and ``read()``
 store or restore one event. ``open_output()`` / ``write_event()`` and
 ``open_input()`` / ``read_event()`` keep a file open for a sequence of
