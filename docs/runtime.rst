@@ -1,0 +1,54 @@
+C++ runtime
+===========
+
+The ArenaEDM library is the runtime that generated event-data models use.
+It is C++17, raises ``arenaedm::Error`` with ``snprintf()`` messages, and
+has no logging facility.
+
+Memory
+------
+
+``arenaedm::mem::MemoryBlock`` is a bounded bump allocator. It may wrap an
+external buffer or own one. ``reset()`` rewinds the cursor. Objects taken
+from the block must be destroyed before that reset.
+
+``arenaedm::mem::Ref<T>`` is ``std::shared_ptr<T>``.
+
+``arenaedm::LocalMemory`` is ``mem::Pools<mem::MemoryBlock>``. Each pooled
+type has a unique ``PoolTraits<T>::id``. ``create<T>(args...)`` constructs
+an object in the memory block and keeps a pool reference to it.
+
+Collections
+-----------
+
+``MapTraits`` selects a container from key type, value type, and
+``MapTag`` bits:
+
+* ordered, sparse, and ambiguous flags choose ``std::map``,
+  ``std::unordered_map``, ``std::multimap``, or ``std::unordered_multimap``
+* the common waveform case, ordered ``size_t`` keys of trivial values,
+  uses ``std::vector``
+
+``Map<KeyT, ValueT, Tag>`` is the collection of ``Ref<ValueT>`` used by
+generated association fields.
+
+Reset
+-----
+
+``arenaedm::edm::reset()`` sets arithmetic values to NaN or ``min()``,
+walks C arrays, drops refs and pointers, selects ``std::monostate`` in
+variants, and clears containers.
+
+X-macros
+--------
+
+A generated type publishes a one-level field list:
+
+.. code-block:: cpp
+
+   #define ARENAEDM_Hit_FIELDS(F) \\
+       F(0, energy, double, "", "deposited energy") \\
+       F(1, time,   float,  "", "hit time")
+
+``F`` receives ``(index, name, cppType, staticSize, doc)``. Traits expand
+the same macro through ``ARENAEDM_TRAITS_VISIT``.

@@ -2,9 +2,11 @@
 
 Standalone event-data model runtime and optional generator.
 
-The C++ library is what applications link to allocate, walk, and later
-serialize generated EDMs. Event-structure generation is optional: a tree that
-already has generated sources only needs the C++ library.
+The C++ library is what applications link to allocate, reset, and later
+serialize generated EDMs. It provides `MemoryBlock`, `mem::Ref`, pools,
+map traits, reset helpers, and one-level field X-macros. Event-structure
+generation is optional: a tree that already has generated sources only needs
+the C++ library.
 
 ## Build the library
 
@@ -41,6 +43,8 @@ namespaces.
 ## Layout
 
 - `include/arenaedm/` — public C++ headers
+- `include/arenaedm/mem/` — `Ref`, `MemoryBlock`, pools, map traits
+- `include/arenaedm/edm/` — reset helpers, one-level X-macros, traits
 - `src/` — library sources
 - `python/` — optional generator package
 - `templates/` — generic C++ templates
