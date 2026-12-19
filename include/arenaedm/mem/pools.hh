@@ -52,7 +52,7 @@ class Pools {
     StrategyT & _strategy;
 public:
     explicit Pools(StrategyT & strategy)
-        : _pools(static_cast<std::size_t>(ARENAEDM_MAX_POOLS))
+        : _pools(static_cast<std::size_t>(_M_arenaedm_max_pools))
         , _strategy(strategy)
         {}
 
@@ -71,8 +71,8 @@ public:
     template<typename T>
     Pool<T, StrategyT> & pool_of() {
         const int id = PoolTraits<T>::id;
-        if(id < 0 || id >= ARENAEDM_MAX_POOLS) {
-            raise("pool id %d is outside [0, %d)", id, ARENAEDM_MAX_POOLS);
+        if(id < 0 || id >= _M_arenaedm_max_pools) {
+            raise("pool id %d is outside [0, %d)", id, _M_arenaedm_max_pools);
         }
         auto & slot = _pools[static_cast<std::size_t>(id)];
         if(!slot) {

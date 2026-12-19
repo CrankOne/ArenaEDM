@@ -26,8 +26,8 @@ Collections
 
 * ordered, sparse, and ambiguous flags choose ``std::map``,
   ``std::unordered_map``, ``std::multimap``, or ``std::unordered_multimap``
-* the common waveform case, ordered ``size_t`` keys of trivial values,
-  uses ``std::vector``
+* the common practical case of linear enumerated unambiguous collection,
+  ordered with ``size_t`` keys of trivial values, uses ``std::vector``
 
 ``Map<KeyT, ValueT, Tag>`` is the collection of ``Ref<ValueT>`` used by
 generated association fields.
@@ -46,9 +46,9 @@ A generated type publishes a one-level field list:
 
 .. code-block:: cpp
 
-   #define ARENAEDM_Hit_FIELDS(F) \\
-       F(0, energy, double, "", "deposited energy") \\
-       F(1, time,   float,  "", "hit time")
+   #define _M_arenaedm_Hit_fields(m) \\
+       m(0, energy, double, "", "deposited energy") \\
+       m(1, time,   float,  "", "hit time")
 
-``F`` receives ``(index, name, cppType, staticSize, doc)``. Traits expand
-the same macro through ``ARENAEDM_TRAITS_VISIT``.
+``m`` receives ``(index, name, cppType, staticSize, doc)``. Traits expand
+the same macro through ``_M_arenaedm_traits_visit()``.

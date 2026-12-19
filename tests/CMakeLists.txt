@@ -1,13 +1,20 @@
-function(arenaedm_add_cpp_test name)
-    add_executable(arenaedm-test-${name} cpp/test_${name}.cc)
-    target_link_libraries(arenaedm-test-${name} PRIVATE ArenaEDM::arenaedm)
-    add_test(NAME ${name} COMMAND arenaedm-test-${name})
-endfunction()
+find_package(GTest REQUIRED)
+include(GoogleTest)
 
-arenaedm_add_cpp_test(error)
-arenaedm_add_cpp_test(version)
-arenaedm_add_cpp_test(memory_block)
-arenaedm_add_cpp_test(pools)
-arenaedm_add_cpp_test(mapping)
-arenaedm_add_cpp_test(reset)
-arenaedm_add_cpp_test(xmacro)
+add_executable(arenaedm-unittests
+    cpp/test_error.cc
+    cpp/test_version.cc
+    cpp/test_memory_block.cc
+    cpp/test_pools.cc
+    cpp/test_mapping.cc
+    cpp/test_reset.cc
+    cpp/test_xmacro.cc
+)
+target_link_libraries(arenaedm-unittests
+    PRIVATE
+        ArenaEDM::arenaedm
+        GTest::gtest_main
+)
+arenaedm_enable_coverage(arenaedm-unittests)
+
+gtest_discover_tests(arenaedm-unittests)

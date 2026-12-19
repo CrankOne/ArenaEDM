@@ -19,4 +19,4 @@ public:
 
 }  // namespace arenaedm
 
-#define ARENAEDM_RAISE(...) ::arenaedm::raise(__VA_ARGS__)
+#define _M_arenaedm_raise(...) ::arenaedm::raise(__VA_ARGS__)

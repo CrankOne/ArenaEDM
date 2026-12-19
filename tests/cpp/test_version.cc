@@ -1,18 +1,10 @@
 #include "arenaedm/version.hh"
 
-#include <cstring>
-#include <iostream>
+#include <gtest/gtest.h>
 
-int main() {
-    if(arenaedm::version_major() != 0 || arenaedm::version_minor() != 1) {
-        std::cerr << "unexpected version "
-                  << arenaedm::version_string() << "\n";
-        return 1;
-    }
-    if(std::strcmp(arenaedm::version_string(), "0.1.0") != 0) {
-        std::cerr << "unexpected version string "
-                  << arenaedm::version_string() << "\n";
-        return 1;
-    }
-    return 0;
+TEST(Version, ReportsConfiguredNumbers) {
+    EXPECT_EQ(arenaedm::version_major(), _M_arenaedm_version_major);
+    EXPECT_EQ(arenaedm::version_minor(), _M_arenaedm_version_minor);
+    EXPECT_EQ(arenaedm::version_patch(), _M_arenaedm_version_patch);
+    EXPECT_STREQ(arenaedm::version_string(), _M_arenaedm_version_string);
 }

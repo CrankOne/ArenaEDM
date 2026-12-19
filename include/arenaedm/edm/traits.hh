@@ -29,7 +29,7 @@ struct CallableTraits : CallableTraitsDefault {};
 }  // namespace arenaedm
 
 /// Field callback used while expanding Traits::for_each_attr.
-#define ARENAEDM_TRAITS_VISIT(index, name, cppType, staticSize, doc)            \
+#define _M_arenaedm_traits_visit(index, name, cppType, staticSize, doc)        \
     callable(                                                                  \
         ::arenaedm::edm::CallableTraits<CallableT>::attr_id(index, #name),     \
         obj.name);

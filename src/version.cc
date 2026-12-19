@@ -3,19 +3,19 @@
 namespace arenaedm {
 
 const char * version_string() noexcept {
-    return ARENAEDM_VERSION_STRING;
+    return _M_arenaedm_version_string;
 }
 
 int version_major() noexcept {
-    return ARENAEDM_VERSION_MAJOR;
+    return _M_arenaedm_version_major;
 }
 
 int version_minor() noexcept {
-    return ARENAEDM_VERSION_MINOR;
+    return _M_arenaedm_version_minor;
 }
 
 int version_patch() noexcept {
-    return ARENAEDM_VERSION_PATCH;
+    return _M_arenaedm_version_patch;
 }
 
 }  // namespace arenaedm

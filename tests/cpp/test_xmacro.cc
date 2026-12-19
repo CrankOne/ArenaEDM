@@ -1,7 +1,8 @@
 #include "arenaedm/arenaedm.hh"
 
+#include <gtest/gtest.h>
+
 #include <cstring>
-#include <iostream>
 #include <string>
 #include <vector>
 
@@ -11,10 +12,10 @@ struct Hit {
     int samples[2];
 };
 
-#define ARENAEDM_Hit_FIELDS(F)                                                 \
-    F(0, energy,  double, "",    "deposited energy")                           \
-    F(1, time,    float,  "",    "hit time")                                   \
-    F(2, samples, int,    "[2]", "adc samples")
+#define _M_arenaedm_Hit_fields(m)                                              \
+    m(0, energy,  double, "",    "deposited energy")                           \
+    m(1, time,    float,  "",    "hit time")                                   \
+    m(2, samples, int,    "[2]", "adc samples")
 
 namespace arenaedm {
 namespace edm {
@@ -24,7 +25,7 @@ struct Traits<Hit> {
 
     template<typename CallableT, typename ObjectT = Hit>
     static void for_each_attr(CallableT & callable, ObjectT & obj) {
-        ARENAEDM_Hit_FIELDS(ARENAEDM_TRAITS_VISIT)
+        _M_arenaedm_Hit_fields(_M_arenaedm_traits_visit)
     }
 };
 }  // namespace edm
@@ -38,29 +39,20 @@ struct CollectNames {
     }
 };
 
-int main() {
+TEST(XMacro, IteratesFieldsAndTraits) {
     int nFields = 0;
-#define COUNT_FIELD(index, name, cppType, staticSize, doc) ++nFields;
-    ARENAEDM_Hit_FIELDS(COUNT_FIELD)
-#undef COUNT_FIELD
-    if(nFields != 3) {
-        std::cerr << "expected three fields from the X-macro\n";
-        return 1;
-    }
+#define _M_count_field(index, name, cppType, staticSize, doc) ++nFields;
+    _M_arenaedm_Hit_fields(_M_count_field)
+#undef _M_count_field
+    EXPECT_EQ(nFields, 3);
 
     Hit hit{1.5, 2.5f, {3, 4}};
     CollectNames collect;
     arenaedm::edm::Traits<Hit>::for_each_attr(collect, hit);
-    if(collect.names.size() != 3
-            || collect.names[0] != "energy"
-            || collect.names[2] != "samples") {
-        std::cerr << "traits expansion did not visit Hit fields\n";
-        return 1;
-    }
-    if(std::strcmp(ARENAEDM_X_FIELD_DOC(0, energy, double, "", "deposited energy"),
-                   "deposited energy") != 0) {
-        std::cerr << "field documentation helper failed\n";
-        return 1;
-    }
-    return 0;
+    ASSERT_EQ(collect.names.size(), 3u);
+    EXPECT_EQ(collect.names[0], "energy");
+    EXPECT_EQ(collect.names[2], "samples");
+    EXPECT_STREQ(_M_arenaedm_x_field_doc(0, energy, double, "", "deposited energy"),
+                 "deposited energy");
+    EXPECT_EQ(_M_arenaedm_x_field_index(1, time, float, "", "hit time"), 1);
 }

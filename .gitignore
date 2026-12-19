@@ -1,5 +1,6 @@
 /build/
 /build-*/
+/build-cov/
 /.cache/
 /.venv/
 __pycache__/
@@ -14,3 +15,8 @@ compile_commands.json
 .pytest_cache/
 *.root
 .DS_Store
+*.gcda
+*.gcno
+*.gcov
+/coverage/
+coverage-gcov.cmake

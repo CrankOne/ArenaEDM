@@ -53,7 +53,8 @@ struct MapTraits<KeyT, ValueT, MapTag::ordered, StrategyT,
             mem::Allocator<std::pair<const KeyT, ValueT>, StrategyT>>;
 };
 
-/// Ordered size_t keys of plain values use std::vector.
+/// Linear enumerated unambiguous collections, ordered with size_t keys of
+/// plain values, use std::vector.
 template<typename ValueT, typename StrategyT>
 struct MapTraits<std::size_t, ValueT, MapTag::ordered, StrategyT,
         typename std::enable_if<mem::detail::is_plain_value<ValueT>::value>::type> {

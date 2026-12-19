@@ -16,6 +16,16 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
+C++ unit tests use Google Test. Coverage instrumentation is optional:
+
+```
+cmake -S . -B build-cov -DARENAEDM_ENABLE_COVERAGE=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build build-cov --target coverage
+```
+
+The `coverage` target writes a report under `build-cov/coverage/`. Install
+`gcovr` for a line-coverage summary and HTML report.
+
 On-disk codecs are off by default. The core library builds with no ROOT,
 Avro, or HDF5.
 

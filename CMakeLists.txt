@@ -7,12 +7,14 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(ARENAEDM_BUILD_TESTS "Build ArenaEDM unit tests" ON)
+option(ARENAEDM_ENABLE_COVERAGE "Instrument the C++ library and tests for coverage" OFF)
 option(ARENAEDM_WITH_ROOT "Build the optional ROOT I/O codec" OFF)
 option(ARENAEDM_WITH_AVRO "Build the optional Avro I/O codec" OFF)
 option(ARENAEDM_WITH_HDF5 "Build the optional HDF5 I/O codec" OFF)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/Coverage.cmake)
 
 configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/include/arenaedm/config.hh.in
@@ -34,6 +36,7 @@ target_include_directories(arenaedm
 )
 
 target_compile_features(arenaedm PUBLIC cxx_std_17)
+arenaedm_enable_coverage(arenaedm)
 
 set_target_properties(arenaedm PROPERTIES
     OUTPUT_NAME arenaedm
@@ -62,6 +65,11 @@ endif()
 if(ARENAEDM_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+    if(ARENAEDM_ENABLE_COVERAGE)
+        arenaedm_add_coverage_target()
+    endif()
+elseif(ARENAEDM_ENABLE_COVERAGE)
+    message(FATAL_ERROR "ARENAEDM_ENABLE_COVERAGE requires ARENAEDM_BUILD_TESTS=ON")
 endif()
 
 install(TARGETS arenaedm

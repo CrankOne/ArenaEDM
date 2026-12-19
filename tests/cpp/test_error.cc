@@ -1,18 +1,26 @@
 #include "arenaedm/error.hh"
 
-#include <cstring>
-#include <iostream>
+#include <gtest/gtest.h>
 
-int main() {
+#include <string>
+
+TEST(Error, FormatsMessageWithSnprintf) {
     try {
-        arenaedm::raise("block %p exhausted after %zu bytes", static_cast<void *>(nullptr), size_t(16));
-        std::cerr << "expected arenaedm::Error\n";
-        return 1;
+        _M_arenaedm_raise("block %p exhausted after %zu bytes",
+                          static_cast<void *>(nullptr), size_t(16));
+        FAIL() << "expected arenaedm::Error";
     } catch(const arenaedm::Error & e) {
-        if(!std::strstr(e.what(), "exhausted after 16 bytes")) {
-            std::cerr << "unexpected message: " << e.what() << "\n";
-            return 1;
-        }
+        EXPECT_NE(std::string(e.what()).find("exhausted after 16 bytes"),
+                  std::string::npos)
+            << e.what();
     }
-    return 0;
+}
+
+TEST(Error, NullFormatStillThrows) {
+    EXPECT_THROW(arenaedm::raise(nullptr), arenaedm::Error);
+}
+
+TEST(Error, ConstructsFromString) {
+    arenaedm::Error err(std::string("plain"));
+    EXPECT_STREQ(err.what(), "plain");
 }
