@@ -103,10 +103,12 @@ public:
         ops.collect = [](RootCodec & self, const void * ptr) {
             self.collect_one(*static_cast<const T *>(ptr));
         };
-        ops.create = [](RootCodec & self, LocalMemory & lmem, ObjectID id) {
+        ops.create = [](RootCodec & self, LocalMemory & lmem, ObjectID id) -> void * {
             auto obj = lmem.create<T>(lmem);
             self.typed_read_refs<T>()[id] = obj;
-            self._readObjects[Traits<T>::typeName][id] = obj.get();
+            // The restore loop keeps this pointer. Identity lookups still use
+            // the typed Ref table when a later field resolves an ID.
+            return obj.get();
         };
         ops.write_row = [](RootCodec & self, const void * ptr, TypeState & state) {
             self.write_row(*static_cast<const T *>(ptr), state);
@@ -397,7 +399,6 @@ public:
         }
         if(_nextEvent >= _nEvents) return {};
 
-        _readObjects.clear();
         clear_root_maps();
 
         try {
@@ -412,19 +413,16 @@ public:
             root_detail::raise_root(ex);
         }
 
-        struct Pending {
-            std::string type;
-            ObjectID id;
-            void * ptr;
-            std::size_t index;
-        };
-        std::vector<Pending> pending;
+        // Reuse the previous event's capacity. Each record keeps the created
+        // pointer and the type tables, so restore does not copy a type name
+        // or hash the identity map again.
+        _pending.clear();
 
         // One TTree row or RNTuple entry per type loads every object of that
         // type for this event. Objects are created first so later field
         // restore can resolve refs.
         for(const auto & typeName : _fileTypes) {
-            const auto & ops = require_ops(typeName);
+            const TypeOps & ops = require_ops(typeName);
             TypeState & state = _states[typeName];
             try {
                 if(_format == RootFormat::TTree) {
@@ -451,18 +449,18 @@ public:
             const auto & ids = _format == RootFormat::TTree
                     ? *state.readIDsPtr
                     : state.readIDsOwned;
+            _pending.reserve(_pending.size() + ids.size());
             for(std::size_t i = 0; i < ids.size(); ++i) {
                 const ObjectID id = ids[i];
-                ops.create(*this, lmem, id);
-                pending.push_back(Pending{
-                        typeName, id, _readObjects[typeName][id], i});
+                void * ptr = ops.create(*this, lmem, id);
+                _pending.push_back(Pending{&ops, &state, ptr, i});
             }
             ++state.nextEntry;
         }
 
-        for(const auto & item : pending) {
-            TypeState & state = _states[item.type];
-            const auto & ops = require_ops(item.type);
+        for(const auto & item : _pending) {
+            TypeState & state = *item.state;
+            const TypeOps & ops = *item.ops;
             if(state.fields.empty()) {
                 // Bind field columns from the first restored object, then
                 // load those columns for the entry already selected above.
@@ -470,7 +468,7 @@ public:
                 if(_format == RootFormat::TTree) {
                     if(state.tree->GetEntry(state.nextEntry - 1) <= 0) {
                         raise("ROOT codec: cannot reload %s entry %lld",
-                              item.type.c_str(),
+                              state.name.c_str(),
                               static_cast<long long>(state.nextEntry - 1));
                     }
                 }
@@ -580,10 +578,19 @@ private:
     struct TypeOps {
         std::string name;
         void (*collect)(RootCodec &, const void *);
-        void (*create)(RootCodec &, LocalMemory &, ObjectID);
+        void * (*create)(RootCodec &, LocalMemory &, ObjectID);
         void (*write_row)(RootCodec &, const void *, TypeState &);
         void (*bind_read)(RootCodec &, TypeState &, void *);
         void (*read_row)(RootCodec &, void *, std::size_t, TypeState &, LocalMemory &);
+    };
+
+    /// One created object waiting for field restore. Type tables stay valid
+    /// for the rest of read_event() because bind() is not called there.
+    struct Pending {
+        const TypeOps * ops;
+        TypeState * state;
+        void * ptr;
+        std::size_t index;
     };
 
     std::unordered_map<std::string, TypeOps> _ops;
@@ -591,7 +598,7 @@ private:
     std::unordered_map<std::string, std::unordered_map<const void *, ObjectID>> _writeIDs;
     std::unordered_map<std::string, std::vector<const void *>> _writeObjects;
     std::vector<std::string> _writeOrder;
-    std::unordered_map<std::string, std::unordered_map<ObjectID, void *>> _readObjects;
+    std::vector<Pending> _pending;
     std::unordered_map<std::type_index, void *> _roots;
     std::vector<void (*)(void *)> _rootDeleters;
     std::vector<void *> _rootMaps;
