@@ -33,12 +33,14 @@ ROOT I/O, when enabled:
 
 ```
 source ~/sw/bin/thisroot.sh
-cmake -S . -B build -DARENAEDM_WITH_ROOT=ON -DCMAKE_PREFIX_PATH=$HOME/sw
-cmake --build build
+cmake -S . -B build-root -DARENAEDM_WITH_ROOT=ON -DCMAKE_PREFIX_PATH=$HOME/sw
+cmake --build build-root
+ctest --test-dir build-root --output-on-failure
 ```
 
-The core library is C++17. A ROOT-enabled codec target may compile as C++20
-because this ROOT distribution requires it.
+The core library is C++17. The ROOT codec target compiles as C++20 because
+this ROOT distribution requires it. Applications that write ROOT files
+include `arenaedm/io/root_codec.hh` and link `ArenaEDM::arenaedm_root`.
 
 ## Optional generator
 
@@ -58,6 +60,7 @@ user templates; the default set is `generic`.
 - `include/arenaedm/` — public C++ headers
 - `include/arenaedm/mem/` — `Ref`, `MemoryBlock`, pools, map traits
 - `include/arenaedm/edm/` — reset helpers, one-level X-macros, traits, visitor I/O
+- `include/arenaedm/io/` — optional ROOT codec
 - `src/` — library sources
 - `python/` — optional generator package
 - `templates/` — generic C++ templates

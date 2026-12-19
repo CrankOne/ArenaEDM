@@ -12,6 +12,12 @@ option(ARENAEDM_WITH_ROOT "Build the optional ROOT I/O codec" OFF)
 option(ARENAEDM_WITH_AVRO "Build the optional Avro I/O codec" OFF)
 option(ARENAEDM_WITH_HDF5 "Build the optional HDF5 I/O codec" OFF)
 
+# config.hh records whether the ROOT codec is part of this build.
+set(ARENAEDM_WITH_ROOT_FLAG 0)
+if(ARENAEDM_WITH_ROOT)
+    set(ARENAEDM_WITH_ROOT_FLAG 1)
+endif()
+
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/Coverage.cmake)
@@ -46,12 +52,37 @@ set_target_properties(arenaedm PROPERTIES
 )
 
 if(ARENAEDM_WITH_ROOT)
+    # Source ~/sw/bin/thisroot.sh first so ROOTSYS and the CMake config are visible.
     list(APPEND CMAKE_PREFIX_PATH "$ENV{ROOTSYS}")
-    find_package(ROOT REQUIRED)
+    find_package(ROOT REQUIRED COMPONENTS Tree RIO)
     message(STATUS "ArenaEDM: ROOT I/O enabled (${ROOT_VERSION})")
-    # ROOT codec sources are added when the visitor backend lands.
-    # This ROOT build requires C++20; keep that requirement on the codec
-    # target, not on the core library.
+
+    # The ROOT codec is a separate target. This ROOT distribution requires
+    # C++20, so that requirement stays off the C++17 core library.
+    add_library(arenaedm_root
+        src/root_io.cc
+    )
+    add_library(ArenaEDM::arenaedm_root ALIAS arenaedm_root)
+    target_include_directories(arenaedm_root
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    )
+    target_compile_features(arenaedm_root PUBLIC cxx_std_20)
+    target_link_libraries(arenaedm_root
+        PUBLIC
+            ArenaEDM::arenaedm
+            ROOT::Tree
+            ROOT::RIO
+    )
+    set_target_properties(arenaedm_root PROPERTIES
+        OUTPUT_NAME arenaedm_root
+        VERSION ${PROJECT_VERSION}
+        SOVERSION 0
+        POSITION_INDEPENDENT_CODE ON
+    )
+    arenaedm_enable_coverage(arenaedm_root)
 endif()
 
 if(ARENAEDM_WITH_AVRO)
@@ -78,6 +109,14 @@ install(TARGETS arenaedm
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
+if(ARENAEDM_WITH_ROOT)
+    install(TARGETS arenaedm_root
+        EXPORT ArenaEDMTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+endif()
 install(DIRECTORY include/arenaedm
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     FILES_MATCHING PATTERN "*.hh"

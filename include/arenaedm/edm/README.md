@@ -6,3 +6,6 @@ Public EDM headers:
 - `identity.hh` — write/read identity tables
 - `visit.hh` — static attribute walk
 - `memory_codec.hh` — in-memory collection-plus-ID codec
+
+Optional ROOT I/O lives in `include/arenaedm/io/` and is built only with
+`ARENAEDM_WITH_ROOT=ON`.

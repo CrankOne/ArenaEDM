@@ -21,3 +21,6 @@
 #else
 #   define _M_arenaedm_has_std_format 0
 #endif
+
+// Optional on-disk codecs. The core library stays usable when these are 0.
+#define _M_arenaedm_with_root @ARENAEDM_WITH_ROOT_FLAG@

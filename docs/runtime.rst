@@ -60,5 +60,17 @@ Visitor I/O
 The static visitor walks a compound through ``Traits<T>::for_each_attr``.
 It records identity for shared refs, stores collections as keys plus IDs
 or values, and writes union discriminants. ``MemoryCodec`` is the
-in-memory collection-plus-ID backend used by unit tests. On-disk codecs
-remain optional and are added separately.
+in-memory collection-plus-ID backend used by unit tests.
+
+ROOT I/O
+--------
+
+ROOT I/O is optional at CMake configure time. Enable it with
+``ARENAEDM_WITH_ROOT=ON`` after ``source ~/sw/bin/thisroot.sh``. The core
+library stays C++17. The ROOT codec target compiles as C++20 because this
+ROOT distribution requires it.
+
+``RootCodec`` writes one ``TTree`` per compound type. Each row stores
+``arenaedm_id`` and the object fields. References are IDs, so shared hits
+and self-references keep identity. Include ``arenaedm/io/root_codec.hh``
+and link ``ArenaEDM::arenaedm_root``.
