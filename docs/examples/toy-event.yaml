@@ -1,0 +1,67 @@
+---
+$version: "1.0"
+$doc: |
+  Toy event used by the ArenaEDM schema examples.
+
+$extern-types:
+  - DetKey
+
+Hit:
+  $doc: Elementary measurement.
+  $naturalKey: DetKey
+  id: DetKey @ Detector key of this hit
+  energy: double @ Deposited energy
+  time: float @ Hit time
+
+Cluster:
+  $doc: Group of hits that share identity with the event hit collection.
+  hits:
+    type:
+      setOf: Hit
+      idxBy: DetKey
+      features: [sparse, ambig]
+    doc: Hits that belong to this cluster
+
+Score:
+  $doc: Score that may refer to another score.
+  parent: Score @ Optional parent score
+  value: double @ Score value
+
+Raw:
+  $doc: Raw payload with a union and a linear sample collection.
+  samples:
+    type:
+      setOf: int
+      idxBy: size_t
+      features: [ordered]
+    doc: Linear enumerated samples
+  payload:
+    type:
+      oneOf:
+        hits: Hit @ Hit payload
+        raw: Cluster @ Cluster payload
+    doc: Optional typed payload
+  window: float[4] @ Fixed sample window
+
+Event:
+  $doc: Root object chosen with --root Event.
+  run: int @ Run number
+  truth: Hit @ Optional truth hit
+  hits:
+    type:
+      setOf: Hit
+      idxBy: DetKey
+      features: [sparse]
+    doc: Hits recorded in this event
+  clusters:
+    type:
+      setOf: Cluster
+      idxBy: DetKey
+      features: [sparse, ambig]
+    doc: Clusters reconstructed from hits
+  scores:
+    type:
+      setOf: Score
+      idxBy: size_t
+      features: [ordered]
+    doc: Scores associated with this event

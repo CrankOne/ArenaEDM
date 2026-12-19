@@ -1,0 +1,133 @@
+# ArenaEDM event-structure schema, version 1.0
+#
+# This file is the normative key catalogue for YAML documents. The .rst
+# pages under docs/schema/ describe the same rules in prose, with examples.
+# A later generator must accept every construct listed here and reject every
+# construct listed under reject.
+
+version: "1.0"
+
+cli:
+  required:
+    - --root
+    - --namespace
+  namespace: "One argument. ns1::ns2 means nested namespaces ns1 and ns2."
+  root: "Names one compound type after all documents are merged. Event is not special."
+
+documents:
+  order: independent
+  merge: "All input files are loaded, then types are resolved against the full set."
+  keys:
+    $version:
+      required: true
+      value: "1.0"
+    $doc:
+      required: false
+      value: string
+    $include-decl:
+      required: false
+      value: list of header paths
+    $include-impl:
+      required: false
+      value: list of header paths
+    $preamble-decl:
+      required: false
+      value: string of C++ inserted into generated headers
+    $preamble-impl:
+      required: false
+      value: string of C++ inserted into generated sources
+    $extern-types:
+      required: false
+      value: "list of C++ type names that are not declared in these documents"
+    <TypeName>:
+      required: false
+      value: type mapping
+
+types:
+  name: "C++ identifier, unique across the merged document set"
+  keys:
+    $doc: string
+    $naturalKey: "C++ type used as the natural collection key"
+    $inherits: "list of type forms; reserved for later generator support"
+    $customGetters: mapping of getter name to {cpp, doc}
+    <attrName>: "short string or long attribute mapping"
+
+attributes:
+  short:
+    scalar: "Type @ documentation"
+    array: "Type[N] @ documentation  or  Type[N,M] @ documentation"
+  long:
+    required: [type, doc]
+    optional: [getter, reset]
+    getter: "true, false, or omitted; false disables the default numeric getter"
+    reset: "C++ statement snippet used by generated reset()"
+  type_forms:
+    cppType: "external or builtin C++ type"
+    ref: "declared compound type; generated field is arenaedm::mem::Ref<T>"
+    setOf: "collection"
+    oneOf: "union"
+
+collections:
+  keys:
+    setOf: "type form or type name"
+    idxBy: "key type; default size_t for ordered linear collections of trivial values, otherwise required"
+    features: "non-empty list drawn from ordered, sparse, ambig"
+    staticSize: "positive integer or list of positive integers"
+    mainAssociation: "bool, default true when setOf is a declared compound type"
+  staticSize_requires:
+    features: [ordered]
+    forbidden_features: [sparse, ambig]
+  vector_case:
+    features: [ordered]
+    idxBy: size_t
+    setOf: "trivial builtin or extern scalar"
+    container: std::vector
+
+unions:
+  oneOf: "mapping of alternative name to short string or {type, doc}"
+  generated: "std::variant<std::monostate, ...>"
+
+custom_getters:
+  cpp: "C++ return expression using obj"
+  doc: string
+
+builtins:
+  - bool
+  - char
+  - signed char
+  - unsigned char
+  - short
+  - unsigned short
+  - int
+  - unsigned
+  - unsigned int
+  - long
+  - unsigned long
+  - long long
+  - unsigned long long
+  - float
+  - double
+  - long double
+  - int8_t
+  - uint8_t
+  - int16_t
+  - uint16_t
+  - int32_t
+  - uint32_t
+  - int64_t
+  - uint64_t
+  - size_t
+  - ptrdiff_t
+
+reject:
+  - unknown keys at document, type, attribute, collection, union, or getter level
+  - duplicate type names in one file or across files
+  - unresolved type names that are neither declared nor listed in $extern-types
+  - missing --root or a --root name that is not a declared type
+  - missing --namespace
+  - empty features, or features outside {ordered, sparse, ambig}
+  - staticSize combined with sparse or ambig
+  - short form without @ documentation
+  - $version other than 1.0
+  - document root that is not a mapping
+  - type body that is not a mapping

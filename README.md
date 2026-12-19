@@ -58,5 +58,7 @@ namespaces.
 - `src/` — library sources
 - `python/` — optional generator package
 - `templates/` — generic C++ templates
+- `schema/edm-1.0.yaml` — normative YAML key catalogue
 - `tests/` — unit tests and toy schemas
-- `docs/` — schema and syntax notes
+- `docs/` — runtime and schema documentation
+- `docs/schema/` — structured YAML syntax pages
