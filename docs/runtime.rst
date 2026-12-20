@@ -73,14 +73,16 @@ ROOT distribution requires it.
 
 ``RootCodec`` writes one collection per compound type. Each TTree row or
 RNTuple entry is one event. ``arenaedm_ids`` lists the object IDs of that
-type, and every field is a column with one value per object. TFile keeps
-the readable field names. The reader restores fields by X-macro index.
+type, and every field is a column with one value per object. Those IDs are
+assigned from 1 for each type in one event. TFile keeps the readable field
+names. The reader restores fields by X-macro index.
 The reader creates every object of a type, keeps the pointer, then restores fields.
 Hash-map collections are reserved to the stored size before insert.
 References are IDs, so shared hits and self-references keep identity.
-Per-event identity tables are looked up by ``PoolTraits<T>::id`` and allocate
-from a ``MemoryBlock`` owned by the codec. The map objects themselves are
-placement-newed in that block. The default scratch size is 1 MiB.
+Per-event identity tables are selected by ``PoolTraits<T>::id`` and indexed
+by the dense object ID. They allocate from a ``MemoryBlock`` owned by the
+codec. The table objects themselves are placement-newed in that block.
+The default scratch size is 1 MiB.
 ROOT column buffers stay on the heap. ``set_format()`` chooses
 ``RootFormat::TTree`` or ``RootFormat::RNTuple`` for writing.
 Readers select the layout from the file version. ``write()`` and ``read()``

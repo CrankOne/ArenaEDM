@@ -4,19 +4,20 @@
 ///
 /// Both ROOT layouts store one collection per compound type. Each TTree row
 /// or RNTuple entry is one event: `arenaedm_ids` holds the object IDs of that
-/// type, and every field is a column with one value per object. References
-/// are object IDs, not nested ROOT objects, so shared hits and
-/// self-references keep identity. Collections store keys and either values or
-/// IDs. Unions store the active alternative index and the payload of that
-/// alternative.
+/// type, and every field is a column with one value per object. Those IDs are
+/// assigned from 1 for each type in one event. References are object IDs, not
+/// nested ROOT objects, so shared hits and self-references keep identity.
+/// Collections store keys and either values or IDs. Unions store the active
+/// alternative index and the payload of that alternative.
 ///
 /// The visitor walk and column buffers are shared. `set_format()` chooses
 /// TTree or RNTuple for writing. Readers pick the layout from the file
 /// version.
 ///
-/// Per-event identity tables are indexed by PoolTraits<T>::id and allocate
-/// from a MemoryBlock owned by the codec. ROOT column buffers stay on the
-/// heap because TTree and RNTuple keep those vector addresses across events.
+/// Per-event identity tables are selected by PoolTraits<T>::id and indexed by
+/// the dense object ID. They allocate from a MemoryBlock owned by the codec.
+/// ROOT column buffers stay on the heap because TTree and RNTuple keep those
+/// vector addresses across events.
 ///
 /// This header is compiled only when ARENAEDM_WITH_ROOT is on. The codec
 /// target uses C++20 because the local ROOT distribution requires it. The
@@ -123,8 +124,8 @@ public:
             return obj.get();
         };
         ops.reserve_read = [](RootCodec & self, std::size_t n) {
-            // Reserve before the first insert. MemoryBlock does not reclaim
-            // abandoned hash buckets until the codec scratch is reset.
+            // Size the dense ID table before the first insert. MemoryBlock
+            // does not reclaim abandoned vector storage until scratch reset.
             self.typed_read_refs<T>().reserve(n);
         };
         ops.write_row = [](RootCodec & self, const void * ptr, TypeState & state) {
@@ -628,10 +629,57 @@ private:
     template<typename T>
     using ScratchAlloc = mem::Allocator<T, mem::MemoryBlock>;
 
+    /// Per-event identity table indexed by object ID.
+    ///
+    /// The writer assigns IDs from 1 for each type in one event, so slot `id`
+    /// holds that object's Ref. Slot 0 stays empty for a null ID.
     template<typename T>
-    using ReadRefMap = std::unordered_map<
-            ObjectID, mem::Ref<T>, std::hash<ObjectID>, std::equal_to<ObjectID>,
-            ScratchAlloc<std::pair<const ObjectID, mem::Ref<T>>>>;
+    class ReadRefTable {
+    public:
+        using Ref = mem::Ref<T>;
+
+        struct iterator {
+            Ref * value = nullptr;
+            Ref & operator*() const { return *value; }
+            Ref * operator->() const { return value; }
+            bool operator==(const iterator & other) const { return value == other.value; }
+            bool operator!=(const iterator & other) const { return value != other.value; }
+        };
+
+        explicit ReadRefTable(ScratchAlloc<Ref> alloc)
+            : _refs(alloc)
+            {}
+
+        void reserve(std::size_t n) {
+            // IDs run from 1 to n. Resize once so later inserts do not grow
+            // the scratch-backed vector and abandon the old buffer.
+            _refs.resize(n + 1);
+        }
+
+        Ref & operator[](ObjectID id) {
+            if(id == kNullID) {
+                raise("ROOT codec: cannot store a null object identity");
+            }
+            if(id >= _refs.size()) {
+                raise("ROOT codec: identity %u is outside the dense range 1..%zu",
+                      id, _refs.empty() ? 0 : _refs.size() - 1);
+            }
+            return _refs[id];
+        }
+
+        iterator find(ObjectID id) {
+            if(id == kNullID || id >= _refs.size() || !_refs[id]) return {};
+            return iterator{&_refs[id]};
+        }
+
+        iterator end() const { return {}; }
+
+    private:
+        std::vector<Ref, ScratchAlloc<Ref>> _refs;
+    };
+
+    template<typename T>
+    using ReadRefMap = ReadRefTable<T>;
 
     using WriteIDMap = std::unordered_map<
             const void *, ObjectID, std::hash<const void *>, std::equal_to<const void *>,
@@ -856,7 +904,7 @@ private:
         if(it == typed->end()) {
             raise("ROOT codec: missing root identity %u", id);
         }
-        return it->second;
+        return *it;
     }
 
     void clear_root_maps() {
@@ -892,8 +940,7 @@ private:
         // allocate from the same block. The object is reconstructed after
         // each scratch rewind.
         void * storage = _scratch.template acquire<ReadRefMap<T>>(1);
-        auto * map = new (storage) ReadRefMap<T>(
-                _scratch.of<std::pair<const ObjectID, mem::Ref<T>>>());
+        auto * map = new (storage) ReadRefMap<T>(_scratch.of<mem::Ref<T>>());
         _roots[slot] = map;
         _rootMaps.push_back(map);
         _rootDeleters.push_back([](void * ptr) {
@@ -988,7 +1035,7 @@ public:
         if(it == refs.end()) {
             raise("ROOT codec: unknown %s identity %u", Traits<T>::typeName, id);
         }
-        return it->second;
+        return *it;
     }
 };
 
