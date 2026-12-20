@@ -76,6 +76,7 @@ RNTuple entry is one event. ``arenaedm_ids`` lists the object IDs of that
 type, and every field is a column with one value per object. TFile keeps
 the readable field names. The reader restores fields by X-macro index.
 The reader creates every object of a type, keeps the pointer, then restores fields.
+Hash-map collections are reserved to the stored size before insert.
 References are IDs, so shared hits and self-references keep identity.
 Per-event identity tables are looked up by ``PoolTraits<T>::id`` and allocate
 from a ``MemoryBlock`` owned by the codec. The map objects themselves are

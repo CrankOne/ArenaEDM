@@ -95,6 +95,14 @@ inline void raise_root(const ROOT::RException & ex) {
     raise("ROOT codec: %s", ex.what());
 }
 
+/// True for collections that can size their storage before restore inserts.
+template<typename C, typename = void>
+struct has_reserve : std::false_type {};
+
+template<typename C>
+struct has_reserve<C, std::void_t<decltype(std::declval<C &>().reserve(std::size_t{}))>>
+    : std::true_type {};
+
 }  // namespace root_detail
 
 class RootCodec {
@@ -1399,6 +1407,12 @@ struct MapField : FieldIO {
         }
         const std::size_t begin = offset(index);
         const std::size_t n = sizes[index];
+        // Hash maps grow by rehash. Ordered maps have no reserve().
+        // MemoryBlock does not reclaim abandoned buckets, so sizing once
+        // before insert avoids leftover storage in the event block.
+        if constexpr(has_reserve<Map>::value) {
+            dest.reserve(n);
+        }
         for(std::size_t i = 0; i < n; ++i) {
             Key key{};
             if constexpr(keyArith) {
