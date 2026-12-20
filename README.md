@@ -1,6 +1,31 @@
 # ArenaEDM
 
-Standalone event-data model runtime and optional generator.
+Standalone event-data model runtime and generator.
+
+## Rationale
+
+This library is intended for generating hierarchical data models for
+streamed I/O. A typical example and its primary use case is the event data
+model (EDM) in experimental high-energy physics (HEP), although the library
+itself makes no assumptions about a particular application domain.
+
+Originally developed within the [NA64](https://na64.web.cern.ch/) software
+ecosystem, ArenaEDM has been extracted into a standalone project in the
+context of a possible migration of NA64 to [podio](https://github.com/AIDASoft/podio).
+The primary motivation for this separation, however, is to preserve and further
+develop an alternative approach to EDM design, independently of the
+architectural choices made by the experiment.
+
+While addressing a similar class of problems and haing comparable performance,
+the two projects differ substantially in their design principles. ArenaEDM
+favours direct access to data members, lightweight references, arena-based
+memory management, and compile-time generic programming over elaborate
+generated interfaces and fine-grained object lifetime management. Particular
+emphasis is placed on minimizing indirection, preserving the natural semantics
+of C++ data structures, and keeping the transient data representation largely
+independent of the persistence backend.
+
+## Technical Structure
 
 The C++ library is what applications link to allocate, reset, and later
 serialize generated EDMs. It provides `MemoryBlock`, `mem::Ref`, pools,
