@@ -14,9 +14,9 @@
 /// TTree or RNTuple for writing. Readers pick the layout from the file
 /// version.
 ///
-/// Per-event identity tables and the restore list allocate from a MemoryBlock
-/// owned by the codec. ROOT column buffers stay on the heap because TTree
-/// and RNTuple keep those vector addresses across events.
+/// Per-event identity tables are indexed by PoolTraits<T>::id and allocate
+/// from a MemoryBlock owned by the codec. ROOT column buffers stay on the
+/// heap because TTree and RNTuple keep those vector addresses across events.
 ///
 /// This header is compiled only when ARENAEDM_WITH_ROOT is on. The codec
 /// target uses C++20 because the local ROOT distribution requires it. The
@@ -51,7 +51,6 @@
 #include <optional>
 #include <string>
 #include <type_traits>
-#include <typeindex>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -639,7 +638,9 @@ private:
     std::unordered_map<std::string, WritePtrVec> _writeObjects;
     std::vector<std::string> _writeOrder;
     PendingVec _pending;
-    std::unordered_map<std::type_index, void *> _roots;
+    // Identity-map slots indexed by PoolTraits<T>::id. Those IDs are stable
+    // for a merged schema and dense in [0, _M_arenaedm_max_pools).
+    std::vector<void *> _roots;
     std::vector<void (*)(void *)> _rootDeleters;
     std::vector<void *> _rootMaps;
     TFile * _file = nullptr;
@@ -824,13 +825,25 @@ private:
         (void) lmem;
     }
 
+    template<typename T>
+    static std::size_t root_slot() {
+        const int id = mem::PoolTraits<T>::id;
+        if(id < 0 || id >= _M_arenaedm_max_pools) {
+            raise("ROOT codec: pool id %d of type %s is outside [0, %d)",
+                  id, Traits<T>::typeName, _M_arenaedm_max_pools);
+        }
+        return static_cast<std::size_t>(id);
+    }
+
     template<typename Root>
     mem::Ref<Root> find_root(ObjectID id) {
-        auto holder = _roots.find(std::type_index(typeid(Root)));
-        if(holder == _roots.end()) {
+        const std::size_t slot = root_slot<Root>();
+        auto * typed = slot < _roots.size()
+                ? static_cast<ReadRefMap<Root> *>(_roots[slot])
+                : nullptr;
+        if(!typed) {
             raise("ROOT codec: root holder missing");
         }
-        auto * typed = static_cast<ReadRefMap<Root> *>(holder->second);
         auto it = typed->find(id);
         if(it == typed->end()) {
             raise("ROOT codec: missing root identity %u", id);
@@ -844,7 +857,7 @@ private:
         }
         _rootMaps.clear();
         _rootDeleters.clear();
-        _roots.clear();
+        std::fill(_roots.begin(), _roots.end(), nullptr);
     }
 
     /// Drops per-event scratch containers, then rewinds the codec block.
@@ -863,23 +876,22 @@ private:
 
     template<typename T>
     ReadRefMap<T> & typed_read_refs() {
-        const auto key = std::type_index(typeid(T));
-        auto it = _roots.find(key);
-        if(it == _roots.end()) {
-            // The map object itself lives in the codec scratch. Nodes already
-            // allocate from the same block. The object is reconstructed after
-            // each scratch rewind.
-            void * storage = _scratch.template acquire<ReadRefMap<T>>(1);
-            auto * map = new (storage) ReadRefMap<T>(
-                    _scratch.of<std::pair<const ObjectID, mem::Ref<T>>>());
-            _roots[key] = map;
-            _rootMaps.push_back(map);
-            _rootDeleters.push_back([](void * ptr) {
-                static_cast<ReadRefMap<T> *>(ptr)->~ReadRefMap<T>();
-            });
-            return *map;
+        const std::size_t slot = root_slot<T>();
+        if(void * existing = _roots[slot]) {
+            return *static_cast<ReadRefMap<T> *>(existing);
         }
-        return *static_cast<ReadRefMap<T> *>(it->second);
+        // The map object itself lives in the codec scratch. Nodes already
+        // allocate from the same block. The object is reconstructed after
+        // each scratch rewind.
+        void * storage = _scratch.template acquire<ReadRefMap<T>>(1);
+        auto * map = new (storage) ReadRefMap<T>(
+                _scratch.of<std::pair<const ObjectID, mem::Ref<T>>>());
+        _roots[slot] = map;
+        _rootMaps.push_back(map);
+        _rootDeleters.push_back([](void * ptr) {
+            static_cast<ReadRefMap<T> *>(ptr)->~ReadRefMap<T>();
+        });
+        return *map;
     }
 
     struct CollectVisitor {
@@ -1585,6 +1597,7 @@ std::unique_ptr<root_detail::FieldIO> RootCodec::make_field(const char * name) {
 inline RootCodec::RootCodec(std::size_t scratchBytes)
     : _scratch(scratchBytes)
     , _pending(_scratch.of<Pending>())
+    , _roots(static_cast<std::size_t>(_M_arenaedm_max_pools), nullptr)
     {}
 
 }  // namespace edm

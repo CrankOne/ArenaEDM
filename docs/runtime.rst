@@ -77,8 +77,8 @@ type, and every field is a column with one value per object. TFile keeps
 the readable field names. The reader restores fields by X-macro index.
 The reader creates every object of a type, keeps the pointer, then restores fields.
 References are IDs, so shared hits and self-references keep identity.
-Per-event identity tables and the restore list allocate from a
-``MemoryBlock`` owned by the codec. The map objects themselves are
+Per-event identity tables are looked up by ``PoolTraits<T>::id`` and allocate
+from a ``MemoryBlock`` owned by the codec. The map objects themselves are
 placement-newed in that block. The default scratch size is 1 MiB.
 ROOT column buffers stay on the heap. ``set_format()`` chooses
 ``RootFormat::TTree`` or ``RootFormat::RNTuple`` for writing.
